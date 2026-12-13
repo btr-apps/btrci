@@ -1,0 +1,73 @@
+//! Unit tests for `ManifestLoader` (schema-2 `fleet.toml`, legacy `local.json`, precedence).
+
+import Library.Testing;
+
+import btrci.Manifest;
+
+void testLegacyPrecedenceAndFleetCoexistence() {
+	var dir = TestDir("btrci-manifest-");
+	dir.writeFile(".github/ci/local.json", "{\"jobs\": {\"primary\": {\"platform\": \"macos-arm64\", \"run\": \"true\"}}}\n");
+	dir.writeFile("ci/local.json", "{\"jobs\": {\"fallback\": {\"platform\": \"macos-arm64\", \"run\": \"true\"}}}\n");
+
+	Manifest m = ManifestLoader.discover(dir.path);
+	Expect.intEq((long long)m.schema, 1LL, "schema 1 for legacy local.json");
+	Expect.isTrue(m.isLegacy(), "isLegacy true");
+	Expect.isTrue(m.hasJob("primary"), "primary .github/ci/local.json wins");
+	Expect.isFalse(m.hasJob("fallback"), "fallback ci/local.json ignored when primary exists");
+	Expect.strEq(m.jobs.get("primary").contextFor(), "local/macos-arm64/primary", "legacy context");
+	Expect.strEq(m.jobs.get("primary").capabilityProfile(), "arch=arm64|os=macos", "derived requires profile");
+
+	dir.writeFile(".github/ci/fleet.toml", "schema = 2\nrepo = \"btr-apps/demo\"\n\n[jobs.fleet-job]\nrun = \"true\"\nrequires = { os = \"linux\", arch = \"x86_64\", isolation = \"sandbox\" }\nresources = { cpus = 4, ram_gib = 8, timeout_min = 10 }\nmax_ui_waivers = 0\n");
+
+	Manifest fleet = ManifestLoader.discover(dir.path);
+	Expect.intEq((long long)fleet.schema, 2LL, "fleet.toml selected by default");
+	Expect.isFalse(fleet.isLegacy(), "fleet is not legacy");
+	Expect.isTrue(fleet.jobs.get("fleet-job").hasMaxUiWaivers, "max_ui_waivers parsed");
+	Expect.intEq((long long)fleet.jobs.get("fleet-job").maxUiWaivers, 0LL, "max_ui_waivers value");
+
+	Manifest routed = ManifestLoader.discover(dir.path, "", ["primary"]);
+	Expect.intEq((long long)routed.schema, 1LL, "explicit legacy job routes to local.json");
+	Expect.isTrue(routed.hasJob("primary"), "primary job present");
+}
+
+void testSchema2FleetFormatAndCaches() {
+	var dir = TestDir("btrci-fleet-");
+	string path = dir.writeFile("fleet.toml", "schema = 2\n" + "repo = \"btr-apps/btrc\"\n\n" + "[caches.nix-store]\n" + "scope = \"shared-ro\"\n" + "path = \"/nix/store\"\n" + "mount = \"/nix/store\"\n" + "key = \"flake.lock\"\n\n" + "[jobs.windows-x64-native]\n" + "run = \"btrc-build test\"\n" + "requires = { os = \"windows\", arch = \"x86_64\", isolation = \"vm-ephemeral\" }\n" + "vm_image = \"windows11-x64-btrc\"\n" + "resources = { cpus = 8, ram_gib = 16, timeout_min = 30 }\n\n" + "[jobs.gpu-nvidia-cuda]\n" + "run = \"btrc-build test gpu\"\n" + "requires = { os = \"linux\", arch = \"x86_64\", gpu = \"nvidia-cuda\", isolation = \"bare-metal\" }\n" + "locks = [\"gpu:nvidia\"]\n" + "resources = { cpus = 8, ram_gib = 16, timeout_min = 25 }\n");
+
+	Manifest manifest = ManifestLoader.loadFleetToml(path);
+	Expect.intEq((long long)manifest.schema, 2LL, "schema 2");
+	Expect.strEq(manifest.repo, "btr-apps/btrc", "repo slug");
+	Expect.strEq(manifest.trustedOwner, "btr-apps", "default trustedOwner from repo");
+	Expect.isTrue(manifest.caches.contains("nix-store"), "cache loaded");
+	Expect.isTrue(manifest.caches.get("nix-store").readOnly(), "shared-ro readOnly");
+	Expect.strEq(manifest.jobs.get("windows-x64-native").vmImage, "windows11-x64-btrc", "vm_image");
+	Expect.strEq(manifest.jobs.get("windows-x64-native").contextFor(), "local/windows-x86_64/windows-x64-native", "windows context");
+	Expect.intEq((long long)manifest.jobs.get("gpu-nvidia-cuda").locks.length, 1LL, "lock count");
+	Expect.strEq(manifest.jobs.get("gpu-nvidia-cuda").locks.get(0), "gpu:nvidia", "lock name");
+}
+
+void testMissingManifestNamesBothLegacyPaths() {
+	var dir = TestDir("btrci-missing-");
+	string errMsg = "";
+	try {
+		ManifestLoader.discover(dir.path);
+	} catch (string err) {
+		errMsg = err;
+	}
+	Expect.contains(errMsg, ".github/ci/local.json", "error mentions primary legacy path");
+	Expect.contains(errMsg, "ci/local.json", "error mentions fallback legacy path");
+}
+
+void testInvalidCacheScopeRejected() {
+	var dir = TestDir("btrci-badscope-");
+	string path = dir.writeFile("fleet.toml", "schema = 2\n[caches.bad]\nscope = \"bogus\"\n[jobs.ok]\nrun = \"true\"\n");
+	string errMsg = "";
+	try {
+		ManifestLoader.loadFleetToml(path);
+	} catch (string err) {
+		errMsg = err;
+	}
+	Expect.contains(errMsg, "invalid scope", "invalid cache scope rejected");
+}
+
+int main() { return TestSuite("Manifest").add("legacy precedence and fleet coexistence", testLegacyPrecedenceAndFleetCoexistence).add("schema 2 fleet format and caches", testSchema2FleetFormatAndCaches).add("missing manifest names both legacy paths", testMissingManifestNamesBothLegacyPaths).add("invalid cache scope rejected", testInvalidCacheScopeRejected).run(); }

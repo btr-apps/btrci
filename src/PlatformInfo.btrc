@@ -1,0 +1,115 @@
+//! Host OS, architecture, hardware capacity, and standard `btrci` directory paths.
+
+import Library.System.FileSystem;
+import Library.System.Platform;
+
+/// Host identity and standard directory layout for `btrci`.
+class PlatformInfo {
+	/// Normalized OS name matching `btrci` manifest and status contexts (`macos`, `linux`, `windows`).
+	class string currentOs() {
+		if (Platform.isMacOS()) { return "macos"; }
+		if (Platform.isLinux()) { return "linux"; }
+		if (Platform.isWindows()) { return "windows"; }
+		return Platform.osName().toLower();
+	}
+
+	/// Normalized CPU architecture label (`arm64`, `aarch64`, `x86_64`).
+	class string currentArch() {
+		string summary = Platform.hostSummary().toLower();
+		if (summary.contains("(arm64)") || summary.contains("(aarch64)")) {
+			return Platform.isMacOS() ? "arm64" : "aarch64";
+		}
+		if (summary.contains("(x86_64)") || summary.contains("(amd64)")) {
+			return "x86_64";
+		}
+		return "unknown";
+	}
+
+	/// Canonical capability architecture (`arm64` or `x86_64`) for `[jobs.*.requires]` matching.
+	class string capabilityArch() {
+		string arch = PlatformInfo.currentArch();
+		return arch == "aarch64" ? "arm64" : arch;
+	}
+
+	/// Canonical `<os>-<arch>` platform string used in `local/<platform>/<job>` contexts.
+	class string currentPlatform() { return f"{PlatformInfo.currentOs()}-{PlatformInfo.currentArch()}"; }
+
+	/// Hostname of the local machine.
+	class string hostname() {
+		string name = Platform.hostname().trim();
+		return name.isEmpty() ? "local" : name;
+	}
+
+	/// Logical CPU count available on this host.
+	class int cpuCount() {
+		int cpus = Platform.cpuCount();
+		return cpus > 0 ? cpus : 4;
+	}
+
+	/// Installed physical memory on this host in GiB (at least 1).
+	class int ramGiB() {
+		unsigned long long bytes = Platform.totalMemoryBytes();
+		unsigned long long gib = bytes / (1024ULL * 1024ULL * 1024ULL);
+		if (gib == 0ULL) { return 64; }
+		return (int)gib;
+	}
+
+	/// Current user home directory.
+	class string homeDir() {
+		string home = Environment.get("HOME", "").trim();
+		if (!home.isEmpty()) { return home; }
+		string winHome = Environment.get("USERPROFILE", "").trim();
+		return winHome;
+	}
+
+	/// Expands a leading `~` or `~/` against the current user's home directory.
+	class string expandUser(string raw) {
+		if (raw.isEmpty()) { return ""; }
+		string home = PlatformInfo.homeDir();
+		if (home.isEmpty()) { return raw; }
+		if (raw == "~") { return home; }
+		if (raw.startsWith("~/")) {
+			return PathTools.join(home, raw.substring(2, raw.length));
+		}
+		return raw;
+	}
+
+	/// Root cache directory (`$BTRCI_CACHE_DIR` or `~/.cache/btrci`).
+	class string defaultCacheRoot() {
+		string overrideDir = Environment.get("BTRCI_CACHE_DIR", "").trim();
+		if (!overrideDir.isEmpty()) { return PlatformInfo.expandUser(overrideDir); }
+		string home = PlatformInfo.homeDir();
+		if (home.isEmpty()) { return ".cache/btrci"; }
+		return PathTools.join(PathTools.join(home, ".cache"), "btrci");
+	}
+
+	/// Coordination lock directory (`$BTRCI_LOCKS_DIR` or `~/.cache/btrc/locks`).
+	class string defaultLocksDir() {
+		string overrideDir = Environment.get("BTRCI_LOCKS_DIR", "").trim();
+		if (!overrideDir.isEmpty()) { return PlatformInfo.expandUser(overrideDir); }
+		string home = PlatformInfo.homeDir();
+		if (home.isEmpty()) { return ".cache/btrc/locks"; }
+		return PathTools.join(PathTools.join(PathTools.join(home, ".cache"), "btrc"), "locks");
+	}
+
+	/// Content-addressed receipt directory (`$BTRCI_RECEIPTS_DIR` or `<cache>/receipts`).
+	class string defaultReceiptsDir() {
+		string overrideDir = Environment.get("BTRCI_RECEIPTS_DIR", "").trim();
+		if (!overrideDir.isEmpty()) { return PlatformInfo.expandUser(overrideDir); }
+		return PathTools.join(PlatformInfo.defaultCacheRoot(), "receipts");
+	}
+
+	/// In-flight dedupe lease directory (`$BTRCI_LEASES_DIR` or `<cache>/leases`).
+	class string defaultLeasesDir() {
+		string overrideDir = Environment.get("BTRCI_LEASES_DIR", "").trim();
+		if (!overrideDir.isEmpty()) { return PlatformInfo.expandUser(overrideDir); }
+		return PathTools.join(PlatformInfo.defaultCacheRoot(), "leases");
+	}
+
+	/// Per-job log directory (`$BTRCI_LOGS_DIR` or `<cache>/logs`).
+	class string defaultLogsDir() {
+		string overrideDir = Environment.get("BTRCI_LOGS_DIR", "").trim();
+		if (!overrideDir.isEmpty()) { return PlatformInfo.expandUser(overrideDir); }
+		return PathTools.join(PlatformInfo.defaultCacheRoot(), "logs");
+	}
+}

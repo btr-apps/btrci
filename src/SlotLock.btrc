@@ -1,0 +1,217 @@
+//! Cross-process exclusive locks and N-slot semaphores built on `AdvisoryFileLock`.
+//!
+//! Absorbs `withlock.sh` and multi-slot build semaphores (such as the two-slot
+//! `btrcc-build` lock) into `btrci` using RAII advisory locks.
+
+import Library.System.FileSystem;
+import Library.System.FileSystem.FileSystemHandles;
+import Library.System.FileSystem.FileSystemTypes;
+import Library.System.Process;
+import Library.System.Terminal.Console;
+
+import ./PlatformInfo.btrc;
+
+/// An active exclusive or semaphore-slot advisory lock lease.
+///
+/// Closes automatically when dropped or when `close()` is called.
+class SlotLease {
+	public string name;
+	public int slot;
+	public int totalSlots;
+	public string lockPath;
+	private AdvisoryFileLock? handle;
+
+	public SlotLease(string name, int slot, int totalSlots, string lockPath, AdvisoryFileLock handle) {
+		self.name = name;
+		self.slot = slot;
+		self.totalSlots = totalSlots;
+		self.lockPath = lockPath;
+		self.handle = handle;
+	}
+
+	/// Whether this lease still holds the underlying advisory lock.
+	public bool isHeld() {
+		AdvisoryFileLock? lock = self.handle;
+		return lock != null && lock.isOpen();
+	}
+
+	/// Closes and releases the advisory lock immediately (idempotent).
+	public void close() {
+		AdvisoryFileLock? lock = self.handle;
+		if (lock != null) {
+			lock.close();
+			self.handle = null;
+		}
+	}
+
+	public void __del__() { self.close(); }
+}
+
+/// Exclusive named locks and N-slot counting semaphores backed by regular lock files.
+class SlotLock {
+	/// Maps a logical lock name (such as `gate`, `push-btrci`, or `gpu:nvidia`) to a
+	/// safe filename inside the lock directory.
+	class string sanitizeName(string raw) {
+		string trimmed = raw.trim();
+		if (trimmed.isEmpty() || trimmed == "." || trimmed == ".." || trimmed.contains("..")) {
+			throw f"btrci: invalid lock name '{raw}'";
+		}
+		var out = StringBuilder();
+		for ch in trimmed {
+			bool ok = Strings.isAlnum(ch) || ch == '-' || ch == '_' || ch == '.';
+			out.appendChar(ok ? ch : '_');
+		}
+		string cleaned = out.toString();
+		if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
+			throw f"btrci: invalid lock name '{raw}'";
+		}
+		return cleaned;
+	}
+
+	/// Returns the lock file path for `name` (slot `0` = single exclusive file, `1..N` = `name.<slot>`).
+	class string lockFilePath(string name, int slot, string locksDir = "") {
+		string dir = locksDir.isEmpty() ? PlatformInfo.defaultLocksDir() : PlatformInfo.expandUser(locksDir);
+		string safe = SlotLock.sanitizeName(name);
+		string fileName = slot > 0 ? f"{safe}.{slot}" : safe;
+		return PathTools.join(dir, fileName);
+	}
+
+	/// Ensures the lock directory exists, returning its resolved path.
+	class string ensureLocksDir(string locksDir = "") {
+		string dir = locksDir.isEmpty() ? PlatformInfo.defaultLocksDir() : PlatformInfo.expandUser(locksDir);
+		if (!FileSystem.isDir(dir)) {
+			if (FileSystem.mkdirp(dir, 0o755) != 0 && !FileSystem.isDir(dir)) {
+				throw f"btrci: failed to create lock directory '{dir}'";
+			}
+		}
+		return dir;
+	}
+
+	/// Attempts to acquire one slot without blocking; returns null when all slots are busy.
+	class SlotLease? tryAcquire(string name, int slots = 1, string locksDir = "") {
+		if (slots < 1) {
+			throw f"btrci: lock '{name}' requires slots >= 1, got {slots}";
+		}
+		string dir = SlotLock.ensureLocksDir(locksDir);
+		if (slots == 1) {
+			string path = SlotLock.lockFilePath(name, 0, dir);
+			AdvisoryLockOpen opened = AdvisoryFileLock.acquire(path, false);
+			if (opened.ok()) {
+				return SlotLease(name, 0, 1, path, opened.value());
+			}
+			FileSystemErrorKind kind = opened.error().kind();
+			if (kind == FS_RESOURCE_EXHAUSTED || kind == FS_ACCESS_DENIED) {
+				return null;
+			}
+			throw f"btrci: lock '{name}' ({path}): {opened.error().message()}";
+		}
+
+		for (int idx = 1; idx <= slots; idx++) {
+			string path = SlotLock.lockFilePath(name, idx, dir);
+			AdvisoryLockOpen opened = AdvisoryFileLock.acquire(path, false);
+			if (opened.ok()) {
+				return SlotLease(name, idx, slots, path, opened.value());
+			}
+			FileSystemErrorKind kind = opened.error().kind();
+			if (kind != FS_RESOURCE_EXHAUSTED && kind != FS_ACCESS_DENIED) {
+				throw f"btrci: lock '{name}' slot {idx} ({path}): {opened.error().message()}";
+			}
+		}
+		return null;
+	}
+
+	/// Acquires a single lock or one slot of an N-slot semaphore, blocking until available
+	/// or until `timeoutMs` elapses (`0` waits indefinitely).
+	class SlotLease acquire(string name, int slots = 1, string locksDir = "", int pollMs = 50, int timeoutMs = 0) {
+		if (slots < 1) {
+			throw f"btrci: lock '{name}' requires slots >= 1, got {slots}";
+		}
+		string dir = SlotLock.ensureLocksDir(locksDir);
+		if (slots == 1 && timeoutMs <= 0) {
+			string path = SlotLock.lockFilePath(name, 0, dir);
+			AdvisoryLockOpen opened = AdvisoryFileLock.acquire(path, true);
+			if (!opened.ok()) {
+				throw f"btrci: lock '{name}' ({path}): {opened.error().message()}";
+			}
+			return SlotLease(name, 0, 1, path, opened.value());
+		}
+
+		int step = pollMs > 0 ? pollMs : 50;
+		long long deadline = timeoutMs > 0 ? MonotonicClock.deadlineAfter((long long)timeoutMs) : 0LL;
+		while (true) {
+			SlotLease? lease = SlotLock.tryAcquire(name, slots, dir);
+			if (lease != null) {
+				return lease;
+			}
+			if (timeoutMs > 0 && !MonotonicClock.before(deadline)) {
+				throw f"btrci: timed out after {timeoutMs} ms waiting for lock '{name}' (slots={slots})";
+			}
+			Timer.sleepMillis(step);
+		}
+		throw f"btrci: unreachable lock acquire state for '{name}'";
+	}
+
+	/// Acquires multiple exclusive locks in canonical sorted order to prevent deadlocks.
+	///
+	/// Releases any already-held leases if a later acquisition throws.
+	class Vector<SlotLease> acquireAll(Vector<string> names, string locksDir = "", int timeoutMs = 0) {
+		Vector<string> uniqueNames = [];
+		for raw in names {
+			string trimmed = raw.trim();
+			if (!trimmed.isEmpty() && !uniqueNames.contains(trimmed)) {
+				uniqueNames.push(trimmed);
+			}
+		}
+		uniqueNames.sort();
+		Vector<SlotLease> held = [];
+		try {
+			for name in uniqueNames {
+				held.push(SlotLock.acquire(name, 1, locksDir, 50, timeoutMs));
+			}
+			return held;
+		} catch (string err) {
+			for lease in held {
+				lease.close();
+			}
+			throw err;
+		}
+	}
+
+	/// Closes and releases every lease in `leases`.
+	class void closeAll(Vector<SlotLease> leases) {
+		for lease in leases {
+			lease.close();
+		}
+	}
+
+	/// Runs `command` while holding `name` (or one slot of an N-slot semaphore) and
+	/// returns the command's exit code.
+	class int runLocked(string name, Vector<string> command, int slots = 1, string locksDir = "", bool wait = true, int timeoutMs = 0) {
+		if (command.isEmpty()) {
+			throw "btrci: lock requires a command to execute";
+		}
+		SlotLease? lease = null;
+		if (wait) {
+			lease = SlotLock.acquire(name, slots, locksDir, 50, timeoutMs);
+		} else {
+			lease = SlotLock.tryAcquire(name, slots, locksDir);
+			if (lease == null) {
+				Console.error(f"btrci: lock '{name}' is busy (slots={slots})");
+				return 75;
+			}
+		}
+
+		Vector<string> args = [];
+		for (int i = 1; i < command.length; i++) {
+			args.push(command.get(i));
+		}
+
+		try {
+			bool tty = Console.isTty();
+			ExecResult res = Process.run(command.get(0), args, stdout=COMMAND_OUTPUT_STREAM, stderr=COMMAND_OUTPUT_STREAM, foreground=tty, stdinMode=tty ? CHILD_STDIN_INHERIT : CHILD_STDIN_NULL);
+			return res.code;
+		} finally {
+			lease.close();
+		}
+	}
+}

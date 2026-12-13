@@ -1,0 +1,108 @@
+//! Unit and cross-process tests for `SlotLock` exclusive locks and N-slot semaphores.
+
+import Library.System.FileSystem;
+import Library.System.Process;
+import Library.Testing;
+
+import btrci.SlotLock;
+
+void testExclusiveLockBlocksSecondAndCloses() {
+	var dir = TestDir("btrci-lock-");
+	SlotLease? first = SlotLock.tryAcquire("gate", 1, dir.path);
+	if (first == null) { Expect.fail("first acquire should succeed"); return; }
+	Expect.isTrue(first.isHeld(), "first lease should be held");
+	Expect.intEq((long long)first.slot, 0LL, "exclusive lock uses slot 0");
+
+	SlotLease? second = SlotLock.tryAcquire("gate", 1, dir.path);
+	Expect.isTrue(second == null, "second non-blocking acquire should see busy lock");
+
+	first.close();
+	Expect.isFalse(first.isHeld(), "closed lease should report not held");
+
+	SlotLease? third = SlotLock.tryAcquire("gate", 1, dir.path);
+	if (third == null) { Expect.fail("acquire after close should succeed"); return; }
+	third.close();
+}
+
+void testMultiSlotSemaphoreRespectsCapacity() {
+	var dir = TestDir("btrci-slots-");
+	SlotLease? slot1 = SlotLock.tryAcquire("btrcc-build", 2, dir.path);
+	SlotLease? slot2 = SlotLock.tryAcquire("btrcc-build", 2, dir.path);
+	SlotLease? slot3 = SlotLock.tryAcquire("btrcc-build", 2, dir.path);
+
+	if (slot1 == null) { Expect.fail("slot 1 should be acquired"); return; }
+	if (slot2 == null) { Expect.fail("slot 2 should be acquired"); return; }
+	Expect.isTrue(slot3 == null, "slot 3 should fail when both slots are held");
+	Expect.intEq((long long)slot1.slot, 1LL, "first slot index");
+	Expect.intEq((long long)slot2.slot, 2LL, "second slot index");
+
+	slot1.close();
+	SlotLease? reused = SlotLock.tryAcquire("btrcc-build", 2, dir.path);
+	if (reused == null) { Expect.fail("released slot 1 should be reused"); return; }
+	Expect.intEq((long long)reused.slot, 1LL, "reused slot index");
+
+	reused.close();
+	slot2.close();
+}
+
+void testAcquireAllCanonicalOrderAndSanitize() {
+	var dir = TestDir("btrci-multi-");
+	Expect.strEq(SlotLock.sanitizeName("gpu:nvidia"), "gpu_nvidia", "colon sanitized");
+	Expect.strEq(SlotLock.sanitizeName("push-btrci"), "push-btrci", "dash preserved");
+
+	Vector<SlotLease> leases = SlotLock.acquireAll(["gpu:nvidia", "gate", "gpu:nvidia"], dir.path);
+	Expect.intEq((long long)leases.length, 2LL, "duplicate lock names deduplicated");
+	Expect.strEq(leases.get(0).name, "gate", "sorted lock order 0");
+	Expect.strEq(leases.get(1).name, "gpu:nvidia", "sorted lock order 1");
+
+	Expect.isTrue(SlotLock.tryAcquire("gpu:nvidia", 1, dir.path) == null, "gpu lock held");
+	Expect.isTrue(SlotLock.tryAcquire("gate", 1, dir.path) == null, "gate lock held");
+
+	SlotLock.closeAll(leases);
+	SlotLease? after = SlotLock.tryAcquire("gpu:nvidia", 1, dir.path);
+	if (after == null) { Expect.fail("lock available after closeAll"); return; }
+	after.close();
+}
+
+void testRunLockedPropagatesExitCodesAndNoWaitBusy() {
+	var dir = TestDir("btrci-runlock-");
+	string marker = dir.join("ran.txt");
+	int rcOk = SlotLock.runLocked("bench", ["sh", "-c", f"echo ok > {ShellWords.quote(marker)}"], 1, dir.path, true);
+	Expect.intEq((long long)rcOk, 0LL, "successful command returns 0");
+	Expect.strEq(FileSystem.readText(marker).trim(), "ok", "command ran and wrote output");
+
+	int rcFail = SlotLock.runLocked("bench", ["sh", "-c", "exit 7"], 1, dir.path, true);
+	Expect.intEq((long long)rcFail, 7LL, "failing command exit code preserved");
+
+	SlotLease? holder = SlotLock.tryAcquire("bench", 1, dir.path);
+	if (holder == null) { Expect.fail("holder acquired bench"); return; }
+	int rcBusy = SlotLock.runLocked("bench", ["true"], 1, dir.path, false);
+	Expect.intEq((long long)rcBusy, 75LL, "no-wait returns 75 when busy");
+	holder.close();
+}
+
+void testTimeoutThrowsWhenBusy() {
+	var dir = TestDir("btrci-timeout-");
+	SlotLease? holder = SlotLock.tryAcquire("signing", 1, dir.path);
+	if (holder == null) { Expect.fail("holder acquired signing"); return; }
+	string errMsg = "";
+	try {
+		SlotLock.acquire("signing", 1, dir.path, 20, 80);
+	} catch (string err) {
+		errMsg = err;
+	}
+	holder.close();
+	Expect.contains(errMsg, "timed out", "timeout error reported");
+}
+
+void testInvalidLockNameRejected() {
+	bool threw = false;
+	try {
+		SlotLock.sanitizeName("../escape");
+	} catch (string _) {
+		threw = true;
+	}
+	Expect.isTrue(threw, "path traversal lock name must throw");
+}
+
+int main() { return TestSuite("SlotLock").add("exclusive lock blocks second and closes", testExclusiveLockBlocksSecondAndCloses).add("multi-slot semaphore respects capacity", testMultiSlotSemaphoreRespectsCapacity).add("acquireAll canonical order and sanitize", testAcquireAllCanonicalOrderAndSanitize).add("runLocked propagates exit codes and no-wait busy", testRunLockedPropagatesExitCodesAndNoWaitBusy).add("timeout throws when busy", testTimeoutThrowsWhenBusy).add("invalid lock name rejected", testInvalidLockNameRejected).run(); }

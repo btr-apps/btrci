@@ -1,0 +1,466 @@
+//! Manifest loading for schema-2 `fleet.toml` and legacy schema-1 `local.json`.
+
+import Library.Core.Data.TOML;
+import Library.System.FileSystem;
+
+/// Declared cache mount/environment entry from `[caches.<name>]`.
+class CacheSpec {
+	public string name;
+	public string scope;
+	public string path;
+	public string url;
+	public string mount;
+	public string env;
+	public string key;
+
+	public CacheSpec(string name) {
+		self.name = name;
+		self.scope = "shared-rw";
+		self.path = "";
+		self.url = "";
+		self.mount = "";
+		self.env = "";
+		self.key = "";
+	}
+
+	/// Whether this cache is mounted read-only.
+	public bool readOnly() { return self.scope == "shared-ro"; }
+}
+
+/// One CI job entry from `fleet.toml` or `local.json`.
+class JobSpec {
+	public string name;
+	public string run;
+	public string platform;
+	public Map<string, string> requires;
+	public Vector<string> locks;
+	public Map<string, int> resources;
+	public bool light;
+	public string vmImage;
+	public string checkpoint;
+	public string guestShell;
+	public bool hasExplicitCaches;
+	public Vector<string> caches;
+	public Vector<string> inputs;
+	public Vector<string> envAllowlist;
+	public Vector<string> dependsOn;
+	public string statusContext;
+	public bool hasMaxUiWaivers;
+	public int maxUiWaivers;
+	public int slots;
+
+	public JobSpec(string name, string run) {
+		self.name = name;
+		self.run = run;
+		self.platform = "";
+		self.requires = {};
+		self.locks = [];
+		self.resources = {};
+		self.light = false;
+		self.vmImage = "";
+		self.checkpoint = "";
+		self.guestShell = "";
+		self.hasExplicitCaches = false;
+		self.caches = [];
+		self.inputs = [];
+		self.envAllowlist = [];
+		self.dependsOn = [];
+		self.statusContext = "";
+		self.hasMaxUiWaivers = false;
+		self.maxUiWaivers = 0;
+		self.slots = 1;
+	}
+
+	/// Stable capability-profile string used as part of dedupe and lease keys.
+	public string capabilityProfile() {
+		Vector<string> keys = [];
+		for k, _ in self.requires {
+			keys.push(k);
+		}
+		if (!keys.isEmpty()) {
+			keys.sort();
+			Vector<string> parts = [];
+			for k in keys {
+				parts.push(f"{k}={self.requires.get(k)}");
+			}
+			return parts.join("|");
+		}
+		if (!self.platform.isEmpty()) {
+			return f"platform={self.platform}";
+		}
+		return "default";
+	}
+
+	/// Effective `<os>-<arch>` platform string for status contexts and reporting.
+	public string effectivePlatform(string fallbackPlatform = "") {
+		if (!self.platform.isEmpty()) { return self.platform; }
+		string osName = self.requires.contains("os") ? self.requires.get("os") : "";
+		string arch = self.requires.contains("arch") ? self.requires.get("arch") : "";
+		if (!osName.isEmpty() && !arch.isEmpty()) {
+			return f"{osName}-{arch}";
+		}
+		if (!osName.isEmpty()) { return osName; }
+		return fallbackPlatform.isEmpty() ? "unknown" : fallbackPlatform;
+	}
+
+	/// GitHub commit status context (`local/<platform>/<job>` or explicit `status_context`).
+	public string contextFor(string resolvedPlatform = "") {
+		if (!self.statusContext.isEmpty()) { return self.statusContext; }
+		string plat = self.effectivePlatform(resolvedPlatform);
+		return f"local/{plat}/{self.name}";
+	}
+
+	/// Integer resource requirement (such as `cpus`, `ram_gib`, `timeout_min`), or `fallback`.
+	public int resourceInt(string key, int fallback) { return self.resources.contains(key) ? self.resources.get(key) : fallback; }
+}
+
+/// Loaded repository CI manifest (`schema = 1` legacy JSON or `schema = 2` TOML).
+class Manifest {
+	public int schema;
+	public string path;
+	public string repo;
+	public Map<string, JobSpec> jobs;
+	public Vector<string> jobOrder;
+	public Map<string, CacheSpec> caches;
+	public Vector<string> cacheOrder;
+	public string trustedOwner;
+
+	public Manifest(int schema, string path, string repo, string trustedOwner) {
+		self.schema = schema;
+		self.path = path;
+		self.repo = repo;
+		self.jobs = {};
+		self.jobOrder = [];
+		self.caches = {};
+		self.cacheOrder = [];
+		self.trustedOwner = trustedOwner;
+	}
+
+	/// Whether this manifest came from legacy schema-1 `local.json`.
+	public bool isLegacy() { return self.schema == 1; }
+
+	/// Whether a job named `name` is declared.
+	public bool hasJob(string name) { return self.jobs.contains(name); }
+
+	/// Path relative to `repoRoot` when inside it, otherwise `self.path`.
+	public string relativePath(string repoRoot) {
+		string absPath = FileSystem.realPath(self.path);
+		if (absPath.isEmpty()) { absPath = FileSystem.absolutePath(self.path); }
+		string absRoot = FileSystem.realPath(repoRoot);
+		if (absRoot.isEmpty()) { absRoot = FileSystem.absolutePath(repoRoot); }
+		string prefix = absRoot.endsWith("/") ? absRoot : f"{absRoot}/";
+		if (absPath.startsWith(prefix)) {
+			return absPath.substring(prefix.length, absPath.length);
+		}
+		return self.path;
+	}
+}
+
+/// Discovers and parses `fleet.toml` and `local.json` manifests.
+class ManifestLoader {
+	class bool isValidCacheScope(string scope) { return scope == "host" || scope == "shared-ro" || scope == "shared-rw" || scope == "ephemeral-overlay"; }
+
+	class Map<string, string> requiresFromPlatform(string platformName) {
+		Map<string, string> req = {};
+		int dash = platformName.indexOf("-");
+		if (dash <= 0 || dash + 1 >= platformName.length) {
+			return req;
+		}
+		req.put("os", platformName.substring(0, dash));
+		req.put("arch", platformName.substring(dash + 1, platformName.length));
+		return req;
+	}
+
+	class Vector<string> jsonStringArray(JSONValue obj, string key) {
+		Vector<string> out = [];
+		if (!obj.has(key)) { return out; }
+		JSONValue arr = obj.get(key);
+		if (!arr.isArray()) { return out; }
+		for (int i = 0; i < arr.length; i++) {
+			JSONValue elem = arr.at(i);
+			if (elem.isString()) { out.push(elem.asString()); }
+		}
+		return out;
+	}
+
+	class Vector<string> tomlStringArray(TOMLTable table, string key) {
+		Vector<string> out = [];
+		TOMLArray? arr = table.optionalArray(key);
+		if (arr == null) { return out; }
+		for (int i = 0; i < arr.length; i++) {
+			out.push(arr.stringAt(i));
+		}
+		return out;
+	}
+
+	class void parseJsonCaches(JSONValue rawCaches, string source, Manifest manifest) {
+		if (!rawCaches.isObject()) {
+			throw f"{source}: [caches] must be a table";
+		}
+		for name in rawCaches.keys() {
+			JSONValue entry = rawCaches.get(name);
+			if (!entry.isObject()) {
+				throw f"{source}: cache '{name}' must be a table";
+			}
+			string scope = entry.has("scope") && entry.get("scope").isString() ? entry.get("scope").asString() : "shared-rw";
+			if (!ManifestLoader.isValidCacheScope(scope)) {
+				throw f"{source}: cache '{name}' has invalid scope '{scope}' (expected one of: ephemeral-overlay, host, shared-ro, shared-rw)";
+			}
+			var spec = CacheSpec(name);
+			spec.scope = scope;
+			if (entry.has("path") && entry.get("path").isString()) { spec.path = entry.get("path").asString(); }
+			if (entry.has("url") && entry.get("url").isString()) { spec.url = entry.get("url").asString(); }
+			if (entry.has("mount") && entry.get("mount").isString()) { spec.mount = entry.get("mount").asString(); }
+			if (entry.has("env") && entry.get("env").isString()) { spec.env = entry.get("env").asString(); }
+			if (entry.has("key") && entry.get("key").isString()) { spec.key = entry.get("key").asString(); }
+			manifest.caches.put(name, spec);
+			manifest.cacheOrder.push(name);
+		}
+	}
+
+	class void parseTomlCaches(TOMLTable rawCaches, string source, Manifest manifest) {
+		for name in rawCaches.keys() {
+			TOMLValue? val = rawCaches.entry(name);
+			if (val == null || val.kind() != TOML_TABLE) {
+				throw f"{source}: cache '{name}' must be a table";
+			}
+			TOMLTable entry = val.asTable();
+			string scope = entry.optionalString("scope", "shared-rw");
+			if (!ManifestLoader.isValidCacheScope(scope)) {
+				throw f"{source}: cache '{name}' has invalid scope '{scope}' (expected one of: ephemeral-overlay, host, shared-ro, shared-rw)";
+			}
+			var spec = CacheSpec(name);
+			spec.scope = scope;
+			spec.path = entry.optionalString("path", "");
+			spec.url = entry.optionalString("url", "");
+			spec.mount = entry.optionalString("mount", "");
+			spec.env = entry.optionalString("env", "");
+			spec.key = entry.optionalString("key", "");
+			manifest.caches.put(name, spec);
+			manifest.cacheOrder.push(name);
+		}
+	}
+
+	/// Loads a legacy schema-1 `local.json` file.
+	class Manifest loadLegacyJson(string path) {
+		if (!FileSystem.isFile(path)) {
+			throw f"btrci: could not read {path}: file does not exist";
+		}
+		string content = FileSystem.readText(path);
+		JSONValue data = JSONValue.parse(content);
+		if (data.isError() || !data.isObject()) {
+			throw f"btrci: could not read {path}: invalid JSON object";
+		}
+		if (!data.has("jobs") || !data.get("jobs").isObject()) {
+			throw f"btrci: {path} must contain a 'jobs' object";
+		}
+		string repo = data.has("repo") && data.get("repo").isString() ? data.get("repo").asString() : "";
+		string trustedOwner = data.has("trusted_owner") && data.get("trusted_owner").isString() ? data.get("trusted_owner").asString() : "";
+		var manifest = Manifest(1, path, repo, trustedOwner);
+		if (data.has("caches")) {
+			ManifestLoader.parseJsonCaches(data.get("caches"), path, manifest);
+		}
+
+		JSONValue rawJobs = data.get("jobs");
+		for name in rawJobs.keys() {
+			JSONValue entry = rawJobs.get(name);
+			if (!entry.isObject() || !entry.has("run") || !entry.get("run").isString() || !entry.has("platform") || !entry.get("platform").isString()) {
+				throw f"btrci: {path}: job '{name}' must define 'platform' and 'run'";
+			}
+			string plat = entry.get("platform").asString();
+			var job = JobSpec(name, entry.get("run").asString());
+			job.platform = plat;
+			if (entry.has("requires") && entry.get("requires").isObject()) {
+				JSONValue reqObj = entry.get("requires");
+				for rk in reqObj.keys() {
+					JSONValue rv = reqObj.get(rk);
+					if (rv.isString()) { job.requires.put(rk, rv.asString()); }
+				}
+			} else {
+				job.requires = ManifestLoader.requiresFromPlatform(plat);
+			}
+			job.locks = ManifestLoader.jsonStringArray(entry, "locks");
+			if (entry.has("resources") && entry.get("resources").isObject()) {
+				JSONValue resObj = entry.get("resources");
+				for rk in resObj.keys() {
+					JSONValue rv = resObj.get(rk);
+					if (rv.isNumber()) { job.resources.put(rk, rv.asInt()); }
+				}
+			}
+			if (entry.has("light") && entry.get("light").isBool()) { job.light = entry.get("light").asBool(); }
+			if (entry.has("vm_image") && entry.get("vm_image").isString()) { job.vmImage = entry.get("vm_image").asString(); }
+			if (entry.has("checkpoint") && entry.get("checkpoint").isString()) { job.checkpoint = entry.get("checkpoint").asString(); }
+			if (entry.has("guest_shell") && entry.get("guest_shell").isString()) { job.guestShell = entry.get("guest_shell").asString(); }
+			if (entry.has("caches") && entry.get("caches").isArray()) {
+				job.hasExplicitCaches = true;
+				job.caches = ManifestLoader.jsonStringArray(entry, "caches");
+			}
+			job.inputs = ManifestLoader.jsonStringArray(entry, "inputs");
+			job.envAllowlist = ManifestLoader.jsonStringArray(entry, "env");
+			job.dependsOn = ManifestLoader.jsonStringArray(entry, "depends_on");
+			if (entry.has("status_context") && entry.get("status_context").isString()) { job.statusContext = entry.get("status_context").asString(); }
+			if (entry.has("slots") && entry.get("slots").isNumber()) { job.slots = entry.get("slots").asInt(); }
+			manifest.jobs.put(name, job);
+			manifest.jobOrder.push(name);
+		}
+		return manifest;
+	}
+
+	/// Loads a schema-2 `fleet.toml` file.
+	class Manifest loadFleetToml(string path) {
+		if (!FileSystem.isFile(path)) {
+			throw f"btrci: could not read {path}: file does not exist";
+		}
+		string content = FileSystem.readText(path);
+		TOMLTable root = TOMLDocument.parse(content, path);
+		if (root.optionalInt("schema", 0) != 2) {
+			throw f"btrci: {path}: expected schema = 2";
+		}
+		TOMLTable? rawJobs = root.optionalTable("jobs");
+		if (rawJobs == null || rawJobs.keys().isEmpty()) {
+			throw f"btrci: {path}: expected non-empty [jobs] table";
+		}
+
+		string repo = root.optionalString("repo", "");
+		string trustedOwner = root.optionalString("trusted_owner", "");
+		if (trustedOwner.isEmpty()) {
+			int slash = repo.indexOf("/");
+			if (slash > 0) {
+				trustedOwner = repo.substring(0, slash);
+			}
+		}
+
+		var manifest = Manifest(2, path, repo, trustedOwner);
+		TOMLTable? rawCaches = root.optionalTable("caches");
+		if (rawCaches != null) {
+			ManifestLoader.parseTomlCaches(rawCaches, path, manifest);
+		}
+
+		for name in rawJobs.keys() {
+			TOMLValue? val = rawJobs.entry(name);
+			if (val == null || val.kind() != TOML_TABLE) {
+				throw f"btrci: {path}: job '{name}' must define 'run'";
+			}
+			TOMLTable entry = val.asTable();
+			if (!entry.has("run")) {
+				throw f"btrci: {path}: job '{name}' must define 'run'";
+			}
+			string runCmd = entry.requireString("run");
+			var job = JobSpec(name, runCmd);
+			job.platform = entry.optionalString("platform", "");
+
+			TOMLTable? reqTable = entry.optionalTable("requires");
+			if (reqTable != null) {
+				for rk in reqTable.keys() {
+					TOMLValue? rv = reqTable.entry(rk);
+					if (rv != null) {
+						job.requires.put(rk, rv.asString());
+					}
+				}
+			}
+
+			job.locks = ManifestLoader.tomlStringArray(entry, "locks");
+			TOMLTable? resTable = entry.optionalTable("resources");
+			if (resTable != null) {
+				for rk in resTable.keys() {
+					TOMLValue? rv = resTable.entry(rk);
+					if (rv != null) {
+						job.resources.put(rk, rv.asInt());
+					}
+				}
+			}
+			job.light = entry.optionalBool("light", false);
+			job.vmImage = entry.optionalString("vm_image", "");
+			job.checkpoint = entry.optionalString("checkpoint", "");
+			job.guestShell = entry.optionalString("guest_shell", "");
+			if (entry.has("caches")) {
+				job.hasExplicitCaches = true;
+				job.caches = ManifestLoader.tomlStringArray(entry, "caches");
+			}
+			job.inputs = ManifestLoader.tomlStringArray(entry, "inputs");
+			job.envAllowlist = ManifestLoader.tomlStringArray(entry, "env");
+			job.dependsOn = ManifestLoader.tomlStringArray(entry, "depends_on");
+			job.statusContext = entry.optionalString("status_context", "");
+			if (entry.has("max_ui_waivers")) {
+				job.hasMaxUiWaivers = true;
+				job.maxUiWaivers = entry.requireInt("max_ui_waivers");
+			}
+			job.slots = entry.optionalInt("slots", 1);
+			manifest.jobs.put(name, job);
+			manifest.jobOrder.push(name);
+		}
+		return manifest;
+	}
+
+	/// Dispatches `.toml` to `loadFleetToml` and everything else to `loadLegacyJson`.
+	class Manifest loadFile(string path) {
+		if (path.toLower().endsWith(".toml")) {
+			return ManifestLoader.loadFleetToml(path);
+		}
+		return ManifestLoader.loadLegacyJson(path);
+	}
+
+	/// Locates and loads the repository manifest with exact fleet/legacy precedence.
+	class Manifest discover(string repoRoot, string explicitPath = "", Vector<string> requestedJobs = []) {
+		if (!explicitPath.isEmpty()) {
+			string candidate = PathTools.isAbsolute(explicitPath) ? explicitPath : PathTools.join(repoRoot, explicitPath);
+			if (!FileSystem.isFile(candidate)) {
+				throw f"btrci: manifest {candidate} does not exist";
+			}
+			return ManifestLoader.loadFile(candidate);
+		}
+
+		string fleetPath = "";
+		for rel in [".github/ci/fleet.toml", "ci/fleet.toml"] {
+			string cand = PathTools.join(repoRoot, rel);
+			if (FileSystem.isFile(cand)) {
+				fleetPath = cand;
+				break;
+			}
+		}
+
+		string legacyPath = "";
+		for rel in [".github/ci/local.json", "ci/local.json"] {
+			string cand = PathTools.join(repoRoot, rel);
+			if (FileSystem.isFile(cand)) {
+				legacyPath = cand;
+				break;
+			}
+		}
+
+		if (!fleetPath.isEmpty()) {
+			Manifest fleet = ManifestLoader.loadFleetToml(fleetPath);
+			if (!requestedJobs.isEmpty() && !legacyPath.isEmpty()) {
+				bool missingInFleet = false;
+				for req in requestedJobs {
+					if (!fleet.hasJob(req)) {
+						missingInFleet = true;
+						break;
+					}
+				}
+				if (missingInFleet) {
+					Manifest legacy = ManifestLoader.loadLegacyJson(legacyPath);
+					bool allInLegacy = true;
+					for req in requestedJobs {
+						if (!legacy.hasJob(req)) {
+							allInLegacy = false;
+							break;
+						}
+					}
+					if (allInLegacy) {
+						return legacy;
+					}
+				}
+			}
+			return fleet;
+		}
+
+		if (!legacyPath.isEmpty()) {
+			return ManifestLoader.loadLegacyJson(legacyPath);
+		}
+
+		string primary = PathTools.join(repoRoot, ".github/ci/local.json");
+		string fallback = PathTools.join(repoRoot, "ci/local.json");
+		throw f"btrci: {primary} or {fallback} (or .github/ci/fleet.toml) does not exist; it names the jobs a local pass may stand in for";
+	}
+}

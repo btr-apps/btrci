@@ -1,18 +1,27 @@
 manifest-version = 1
 
-# btrci is still Python until the btrc rewrite (btr-apps/btrci#2); this manifest
-# names its tasks for btrc-build and disables .btrc-only static checks for now.
-[package]
-name = "btrci"
+[workspace]
+members = ["src", "tests/btrc"]
+build_dir = "build"
+
+[defaults]
+strict_imports = true
+module_units = false
+target = "host"
+
+[tests.unit]
+glob = "tests/btrc/Test*.btrc"
+timeout_seconds = 60
 
 [checks]
-format = false
-pure_btrc = false
-max_class_loc = 0
-warn_class_loc = 0
+format = true
+pure_btrc = true
+pure_roots = ["src", "tests/btrc"]
+max_class_loc = 2000
+warn_class_loc = 500
 
 [task.test]
-description = "Run the pytest suite without real devices"
+description = "Run the Python pytest suite without real devices"
 cmd = ["pytest", "-q"]
 env = { BTRCI_DEVICES = "none" }
 
