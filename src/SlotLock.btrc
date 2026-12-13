@@ -151,10 +151,10 @@ class SlotLock {
 		throw f"btrci: unreachable lock acquire state for '{name}'";
 	}
 
-	/// Acquires multiple exclusive locks in canonical sorted order to prevent deadlocks.
-	///
-	/// Releases any already-held leases if a later acquisition throws.
-	class Vector<SlotLease> acquireAll(Vector<string> names, string locksDir = "", int timeoutMs = 0) {
+	/// Attempts non-blocking acquisition of every lock in `names` (canonical sorted order)
+	/// using per-lock slot counts from `slotCounts` (default `1`). Releases partial leases and
+	/// returns `null` if any lock is currently busy.
+	class Vector<SlotLease>? tryAcquireAllWithSlots(Vector<string> names, Map<string, int> slotCounts, string locksDir = "") {
 		Vector<string> uniqueNames = [];
 		for raw in names {
 			string trimmed = raw.trim();
@@ -166,15 +166,50 @@ class SlotLock {
 		Vector<SlotLease> held = [];
 		try {
 			for name in uniqueNames {
-				held.push(SlotLock.acquire(name, 1, locksDir, 50, timeoutMs));
+				int slots = slotCounts.contains(name) ? slotCounts.get(name) : 1;
+				SlotLease? lease = SlotLock.tryAcquire(name, slots, locksDir);
+				if (lease == null) {
+					SlotLock.closeAll(held);
+					return null;
+				}
+				held.push(lease);
 			}
 			return held;
 		} catch (string err) {
-			for lease in held {
-				lease.close();
-			}
+			SlotLock.closeAll(held);
 			throw err;
 		}
+	}
+
+	/// Acquires multiple locks in canonical sorted order with per-lock slot counts to prevent deadlocks.
+	///
+	/// Releases any already-held leases if a later acquisition throws.
+	class Vector<SlotLease> acquireAllWithSlots(Vector<string> names, Map<string, int> slotCounts, string locksDir = "", int timeoutMs = 0) {
+		Vector<string> uniqueNames = [];
+		for raw in names {
+			string trimmed = raw.trim();
+			if (!trimmed.isEmpty() && !uniqueNames.contains(trimmed)) {
+				uniqueNames.push(trimmed);
+			}
+		}
+		uniqueNames.sort();
+		Vector<SlotLease> held = [];
+		try {
+			for name in uniqueNames {
+				int slots = slotCounts.contains(name) ? slotCounts.get(name) : 1;
+				held.push(SlotLock.acquire(name, slots, locksDir, 50, timeoutMs));
+			}
+			return held;
+		} catch (string err) {
+			SlotLock.closeAll(held);
+			throw err;
+		}
+	}
+
+	/// Acquires multiple exclusive locks in canonical sorted order to prevent deadlocks.
+	class Vector<SlotLease> acquireAll(Vector<string> names, string locksDir = "", int timeoutMs = 0) {
+		Map<string, int> emptySlots = {};
+		return SlotLock.acquireAllWithSlots(names, emptySlots, locksDir, timeoutMs);
 	}
 
 	/// Closes and releases every lease in `leases`.

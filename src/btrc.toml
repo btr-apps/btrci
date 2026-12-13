@@ -15,6 +15,7 @@ exports = [
 	"HostWake",
 	"Executor",
 	"Scheduler",
+	"AdhocRunner",
 	"CLI",
 ]
 

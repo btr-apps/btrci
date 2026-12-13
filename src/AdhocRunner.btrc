@@ -1,0 +1,256 @@
+//! Ad-hoc job execution (`btrci exec`) across local hosts, SSH peers, Podman containers, and BTRVM VMs
+//! with named locks, N-slot semaphores, live log capture, optional receipt recording, and status publishing.
+
+import Library.System.FileSystem;
+import Library.System.Platform;
+import Library.System.Process;
+import Library.System.Terminal.Console;
+
+import ./CacheResolver.btrc;
+import ./DeviceGraph.btrc;
+import ./Executor.btrc;
+import ./GitHubStatuses.btrc;
+import ./GitRepo.btrc;
+import ./HostWake.btrc;
+import ./Manifest.btrc;
+import ./PlatformInfo.btrc;
+import ./ReceiptStore.btrc;
+import ./SlotLock.btrc;
+
+/// Runs an arbitrary command on any configured device node with locks, slots, logs, and optional CI status reporting.
+class AdhocRunner {
+	class string usageText() { return "usage: btrci exec [--node NAME] [--devices PATH] [--wake] [--lock NAME]...\n" + "                  [--slot NAME=N]... [--locks-dir DIR] [--cache NAME]... [--no-cache]\n" + "                  [--timeout SEC] [--log PATH] [--record JOB] [--publish] [--remote NAME]\n" + "                  [--no-bundle] [--] <cmd...>"; }
+
+	class int parsePositiveInt(string flag, string raw) {
+		string trimmed = raw.trim();
+		if (trimmed.isEmpty()) { throw f"btrci exec: {flag} requires a positive integer"; }
+		for ch in trimmed {
+			if (!Strings.isDigit(ch)) {
+				throw f"btrci exec: {flag} requires a positive integer, got '{raw}'";
+			}
+		}
+		int value = Strings.toInt(trimmed);
+		if (value < 1) { throw f"btrci exec: {flag} requires a positive integer, got '{raw}'"; }
+		return value;
+	}
+
+	class string shellJoin(Vector<string> argv) {
+		if (argv.length == 1) { return argv.get(0); }
+		Vector<string> parts = [];
+		for arg in argv { parts.push(ShellWords.quote(arg)); }
+		return parts.join(" ");
+	}
+
+	class string resolveNodePlatform(DeviceNode node) {
+		if (node.isLocalHost()) { return PlatformInfo.currentPlatform(); }
+		string label = node.platformLabel();
+		return label.isEmpty() ? PlatformInfo.currentPlatform() : label;
+	}
+
+	/// Parses `btrci exec` arguments and executes the command on the selected node.
+	class int runExec(Vector<string> args) {
+		string nodeName = "";
+		string devicesPath = "";
+		bool wake = false;
+		Vector<string> lockNames = [];
+		Map<string, int> lockSlots = {};
+		string locksDir = "";
+		Vector<string> cacheArgs = [];
+		bool noCache = false;
+		int timeoutSec = 0;
+		string logPath = "";
+		string recordJob = "";
+		bool publish = false;
+		string remoteOpt = "";
+		bool noBundle = false;
+		Vector<string> cmd = [];
+		bool inCmd = false;
+		int idx = 0;
+		while (idx < args.length) {
+			string tok = args.get(idx);
+			if (inCmd) {
+				cmd.push(tok);
+				idx = idx + 1;
+				continue;
+			}
+			if (tok == "-h" || tok == "--help") {
+				Console.log(AdhocRunner.usageText());
+				return 0;
+			}
+			if (tok == "--") {
+				inCmd = true;
+				idx = idx + 1;
+				continue;
+			}
+			if (tok == "--wake") { wake = true; idx = idx + 1; continue; }
+			if (tok == "--no-cache") { noCache = true; idx = idx + 1; continue; }
+			if (tok == "--publish") { publish = true; idx = idx + 1; continue; }
+			if (tok == "--no-bundle") { noBundle = true; idx = idx + 1; continue; }
+
+			if (tok == "--node" || tok == "--devices" || tok == "--lock" || tok == "--slot" || tok == "--locks-dir" || tok == "--cache" || tok == "--timeout" || tok == "--log" || tok == "--record" || tok == "--remote") {
+				if (idx + 1 >= args.length) { throw f"btrci exec: {tok} requires a value"; }
+				string val = args.get(idx + 1);
+				if (tok == "--node") { nodeName = val; }
+				else if (tok == "--devices") { devicesPath = val; }
+				else if (tok == "--lock") {
+					if (!lockNames.contains(val)) { lockNames.push(val); }
+				} else if (tok == "--slot") {
+					int eq = val.indexOf("=");
+					if (eq <= 0 || eq + 1 >= val.length) {
+						throw f"btrci exec: --slot expects NAME=N, got '{val}'";
+					}
+					string lname = val.substring(0, eq).trim();
+					int slots = AdhocRunner.parsePositiveInt("--slot", val.substring(eq + 1, val.length));
+					lockSlots.put(lname, slots);
+					if (!lockNames.contains(lname)) { lockNames.push(lname); }
+				} else if (tok == "--locks-dir") { locksDir = val; }
+				else if (tok == "--cache") { cacheArgs.push(val); }
+				else if (tok == "--timeout") { timeoutSec = AdhocRunner.parsePositiveInt("--timeout", val); }
+				else if (tok == "--log") { logPath = PlatformInfo.expandUser(val); }
+				else if (tok == "--record") { recordJob = val.trim(); }
+				else if (tok == "--remote") { remoteOpt = val; }
+				idx = idx + 2;
+				continue;
+			}
+			if (tok.startsWith("-")) {
+				throw f"btrci exec: unknown option '{tok}'";
+			}
+			inCmd = true;
+			cmd.push(tok);
+			idx = idx + 1;
+		}
+
+		if (cmd.isEmpty()) {
+			throw AdhocRunner.usageText();
+		}
+		if (publish && recordJob.isEmpty()) {
+			throw "btrci exec: --publish requires --record <job>";
+		}
+
+		DeviceGraph graph = DeviceGraphLoader.discover(devicesPath);
+		string targetName = nodeName.isEmpty() ? graph.localNode : nodeName;
+		if (!graph.nodes.contains(targetName)) {
+			Vector<string> known = graph.nodeOrder.sorted();
+			throw f"btrci exec: unknown device '{targetName}'; configured nodes: {known.join(", ")}";
+		}
+		DeviceNode node = graph.nodes.get(targetName);
+		DeviceNode hostNode = graph.hostFor(node.name);
+		string resolvedPlatform = AdhocRunner.resolveNodePlatform(node);
+
+		// Optionally wake remote SSH hops before acquiring locks or running.
+		if (wake && !hostNode.isLocalHost()) {
+			Vector<DeviceNode> hops = graph.sshHops(hostNode.name);
+			var waker = HostWake(SystemWakeTransport());
+			for (int i = 0; i < hops.length; i++) {
+				DeviceNode hop = hops.get(i);
+				Vector<DeviceNode> jumps = [];
+				for (int j = 0; j < i; j++) { jumps.push(hops.get(j)); }
+				WakeResult wr = waker.wakeNode(hop, 90, 2000, false, jumps);
+				Console.log(f"btrci: wake {wr.node}: {wr.message}");
+				Console.flush();
+				if (!wr.ready()) { return wr.exitCode(); }
+			}
+		}
+
+		// Detect git repo if present (required when --record is requested).
+		GitRepo? maybeRepo = null;
+		string commit = "";
+		string treeHash = "";
+		try {
+			var repo = GitRepo();
+			commit = repo.head();
+			treeHash = repo.tree(commit);
+			maybeRepo = repo;
+		} catch (string err) {
+			if (!recordJob.isEmpty()) {
+				throw f"btrci exec: --record requires a git repository: {err}";
+			}
+		}
+
+		if (!recordJob.isEmpty() && node.isLocalHost()) {
+			GitRepo? r = maybeRepo;
+			if (r != null) {
+				string dirty = r.statusPorcelain();
+				if (!dirty.isEmpty()) {
+					throw f"btrci exec: --record requires a clean working tree:\n{dirty}";
+				}
+			}
+		}
+
+		string cmdText = AdhocRunner.shellJoin(cmd);
+		var job = JobSpec(recordJob.isEmpty() ? "exec" : recordJob, cmdText);
+		job.platform = resolvedPlatform;
+		job.locks = lockNames;
+		job.lockSlots = lockSlots;
+		if (timeoutSec > 0) {
+			int mins = (timeoutSec + 59) / 60;
+			job.resources.put("timeout_min", mins > 0 ? mins : 1);
+		}
+
+		CacheSelection cacheSel = CacheResolver.parseSelection(cacheArgs, noCache);
+		Manifest? maybeManifest = null;
+		GitRepo? mRepo = maybeRepo;
+		if (mRepo != null) {
+			try {
+				maybeManifest = ManifestLoader.discover(mRepo.root(), "", []);
+			} catch (string _) {}
+		}
+		Manifest effectiveManifest = maybeManifest != null ? maybeManifest : Manifest(2, "", "", "");
+		Map<string, string> treeMap = {};
+		if (mRepo != null && !commit.isEmpty()) {
+			treeMap = mRepo.trackedBlobMap(commit);
+		}
+		CacheAttachments attachments = CacheResolver.resolve(effectiveManifest, job, hostNode, node, cacheSel, treeMap, mRepo, commit.isEmpty() ? "HEAD" : commit);
+		Vector<SlotLease> leases = [];
+		if (!lockNames.isEmpty()) {
+			leases = SlotLock.acquireAllWithSlots(lockNames, lockSlots, locksDir);
+		}
+
+		try {
+			string cwd = Platform.currentDirectory();
+			GitRepo? repo = maybeRepo;
+			PreparedCommand prep = (!noBundle && repo != null) ? Executor.prepareCommand(repo, graph, node, job, commit, attachments) : Executor.prepareDirectCommand(graph, node, job, cwd, attachments);
+
+			Vector<DeviceNode> routeNodes = graph.pathTo(node.name);
+			Vector<string> routeNames = [];
+			for rn in routeNodes { routeNames.push(rn.name); }
+			if (routeNames.isEmpty()) { routeNames.push(node.name); }
+			string routeStr = routeNames.join(" -> ");
+			Console.log(f"btrci: {job.name} [{routeStr}]: {cmdText}");
+			Console.flush();
+
+			ExecutionOutcome outcome = Executor.executePrepared(prep, hostNode.name, node.name, timeoutSec, logPath);
+			if (outcome.exitCode != 0) {
+				if (!recordJob.isEmpty()) {
+					Console.log(f"btrci: {recordJob} FAILED (exit {outcome.exitCode}); nothing recorded");
+				}
+				return outcome.exitCode;
+			}
+
+			if (!recordJob.isEmpty() && repo != null) {
+				if (node.isLocalHost()) {
+					if (repo.head() != commit) {
+						Console.error(f"btrci: HEAD moved during {recordJob}; nothing recorded");
+						return 1;
+					}
+					string left = repo.statusPorcelain();
+					if (!left.isEmpty()) {
+						Console.error(f"btrci: {recordJob} left the tree changed:\n{left}");
+						return 1;
+					}
+				}
+				var store = ReceiptStore(repo);
+				store.recordPass(commit, treeHash, job, resolvedPlatform, node.name, hostNode.name, outcome.seconds, treeHash, "tree", attachments, false);
+				string shortSha = commit.length >= 12 ? commit.substring(0, 12) : commit;
+				Console.log(f"btrci: {recordJob} passed in {outcome.seconds} s; recorded for {shortSha}");
+				if (publish) {
+					GitRemote detected = repo.detectGitHubRemote(remoteOpt);
+					GitHubStatuses.publishCommit(store, detected.repoSlug, commit, treeHash);
+				}
+			}
+			return 0;
+		} finally {
+			SlotLock.closeAll(leases);
+		}
+	}
+}

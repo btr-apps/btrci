@@ -105,4 +105,22 @@ void testInvalidLockNameRejected() {
 	Expect.isTrue(threw, "path traversal lock name must throw");
 }
 
-int main() { return TestSuite("SlotLock").add("exclusive lock blocks second and closes", testExclusiveLockBlocksSecondAndCloses).add("multi-slot semaphore respects capacity", testMultiSlotSemaphoreRespectsCapacity).add("acquireAll canonical order and sanitize", testAcquireAllCanonicalOrderAndSanitize).add("runLocked propagates exit codes and no-wait busy", testRunLockedPropagatesExitCodesAndNoWaitBusy).add("timeout throws when busy", testTimeoutThrowsWhenBusy).add("invalid lock name rejected", testInvalidLockNameRejected).run(); }
+void testTryAcquireAllWithSlotsAndRollback() {
+	var dir = TestDir("btrci-multislot-");
+	Map<string, int> slots = { "btrcc-build": 2 };
+	Vector<SlotLease>? first = SlotLock.tryAcquireAllWithSlots(["btrcc-build", "gate"], slots, dir.path);
+	if (first == null) { Expect.fail("first set acquired"); return; }
+
+	// Second caller asks for btrcc-build (slot 2 free) + gate (busy): must roll back btrcc-build slot 2!
+	Vector<SlotLease>? second = SlotLock.tryAcquireAllWithSlots(["btrcc-build", "gate"], slots, dir.path);
+	Expect.isTrue(second == null, "busy exclusive lock blocks combined acquire");
+
+	// Verify slot 2 of btrcc-build was cleanly rolled back and is still free.
+	SlotLease? slot2 = SlotLock.tryAcquire("btrcc-build", 2, dir.path);
+	if (slot2 == null) { Expect.fail("rolled-back btrcc-build slot 2 must remain free"); return; }
+	Expect.intEq((long long)slot2.slot, 2LL, "acquired slot 2 after rollback");
+	slot2.close();
+	SlotLock.closeAll(first);
+}
+
+int main() { return TestSuite("SlotLock").add("exclusive lock blocks second and closes", testExclusiveLockBlocksSecondAndCloses).add("multi-slot semaphore respects capacity", testMultiSlotSemaphoreRespectsCapacity).add("acquireAll canonical order and sanitize", testAcquireAllCanonicalOrderAndSanitize).add("runLocked propagates exit codes and no-wait busy", testRunLockedPropagatesExitCodesAndNoWaitBusy).add("timeout throws when busy", testTimeoutThrowsWhenBusy).add("invalid lock name rejected", testInvalidLockNameRejected).add("tryAcquireAllWithSlots and rollback", testTryAcquireAllWithSlotsAndRollback).run(); }

@@ -126,4 +126,91 @@ void testCliWakeInitrdLuksExitCode2() {
 	}
 }
 
-int main() { return TestSuite("CliEndToEnd").add("plan run status push and dedupe", testCliPlanRunStatusPushAndDedupe).add("lock and job subcommands", testCliLockAndJobSubcommands).add("wake initrd LUKS exit code 2", testCliWakeInitrdLuksExitCode2).run(); }
+void testCliExecLocalRemoteAndBtrvm() {
+	var dir = TestDir("btrci-e2e-exec-");
+	string binDir = dir.mkdir("bin");
+	string originDir = dir.mkdir("origin.git");
+	string workDir = dir.mkdir("work");
+	string noGitDir = dir.mkdir("nogit");
+	string cacheDir = dir.mkdir("cache");
+	string locksDir = dir.mkdir("locks");
+	string execLog = dir.join("exec.log");
+	string postedLog = dir.join("posted.log");
+	string sshLog = dir.join("ssh.log");
+	string btrvmLog = dir.join("btrvm.log");
+
+	string ghPath = dir.writeFile("bin/gh", "#!/bin/sh\n" + f"echo \"$*\" >> \"{postedLog}\"\n", 0o755);
+	FileSystem.chmod(ghPath, 0o755);
+	string fakeSsh = dir.writeFile("bin/fake-ssh", "#!/bin/sh\n" + f"echo \"$*\" >> \"{sshLog}\"\n" + "echo remote-ok\n", 0o755);
+	FileSystem.chmod(fakeSsh, 0o755);
+	string fakeBtrvm = dir.writeFile("bin/fake-btrvm", "#!/bin/sh\n" + f"echo \"$*\" >> \"{btrvmLog}\"\n" + "echo vm-ok\n", 0o755);
+	FileSystem.chmod(fakeBtrvm, 0o755);
+
+	initGitRepo(workDir, originDir);
+	dir.writeFile("work/README.md", "hi\n");
+	var repo = GitRepo(workDir);
+	repo.run(["add", "."]);
+	repo.run(["commit", "-qm", "exec init"]);
+	string sha = repo.head();
+
+	string osName = PlatformInfo.currentOs();
+	string arch = PlatformInfo.currentArch();
+	string devicesPath = dir.writeFile("devices.toml", "local_node = \"mac\"\n\n" + "[nodes.mac]\nkind = \"host\"\ntransport = \"local\"\n\n" + "[nodes.pc]\nkind = \"host\"\ntransport = \"ssh://agent@pc.local\"\n\n" + "[nodes.win-vm]\nkind = \"btrvm\"\nparent = \"mac\"\nvm_dir = \"/var/lib/btrvm/win11\"\ncheckpoint = \"ready\"\nguest_shell = \"pwsh\"\ncapabilities = { os = [\"windows\"], arch = [\"x86_64\"], isolation = [\"vm-ephemeral\"] }\n");
+
+	string oldPath = Environment.get("PATH", "");
+	Vector<string> env = [
+		f"PATH={binDir}:{oldPath}",
+		f"BTRCI_CACHE_DIR={cacheDir}",
+		f"BTRCI_SSH_BIN={fakeSsh}",
+		f"BTRCI_BTRVM_BIN={fakeBtrvm}"
+	];
+
+	// 1. Local exec with lock + 2-slot semaphore + log + record + publish
+	ExecResult localRes = Process.run(btrciBin(), ["exec", "--devices", devicesPath, "--lock", "gate", "--slot", "btrcc-build=2", "--locks-dir", locksDir, "--log", execLog, "--record", "adhoc-check", "--publish", "--", "sh", "-c", "echo adhoc-ok"], cwd=workDir, environment=env, stdinMode=CHILD_STDIN_NULL);
+	Expect.intEq((long long)localRes.code, 0LL, "local exec exits 0");
+	Expect.contains(FileSystem.readText(execLog), "adhoc-ok", "exec log captured output");
+	Expect.contains(FileSystem.readText(postedLog), f"repos/btr-apps/e2e/statuses/{sha} -f state=success -f context=local/{osName}-{arch}/adhoc-check", "exec published status");
+
+	// 2. Remote PC exec outside any git repo (--no-bundle)
+	ExecResult pcRes = Process.run(btrciBin(), ["exec", "--node", "pc", "--devices", devicesPath, "--no-bundle", "--", "echo", "from-pc"], cwd=noGitDir, environment=env, stdinMode=CHILD_STDIN_NULL);
+	Expect.intEq((long long)pcRes.code, 0LL, "remote PC exec exits 0 outside git repo");
+	Expect.contains(pcRes.stdout(), "remote-ok", "fake ssh ran");
+	Expect.contains(FileSystem.readText(sshLog), "agent@pc.local", "ssh targeted pc host");
+
+	// 3. BTRVM exec on local host
+	ExecResult vmRes = Process.run(btrciBin(), ["exec", "--node", "win-vm", "--devices", devicesPath, "--", "Write-Host", "hi"], cwd=workDir, environment=env, stdinMode=CHILD_STDIN_NULL);
+	Expect.intEq((long long)vmRes.code, 0LL, "btrvm exec exits 0");
+	string vmArgs = FileSystem.readText(btrvmLog);
+	Expect.contains(vmArgs, "run-ephemeral /var/lib/btrvm/win11", "btrvm invoked run-ephemeral");
+	Expect.contains(vmArgs, "--checkpoint ready --guest-shell pwsh", "btrvm passed checkpoint and shell");
+}
+
+void testCliParallelLockSlots() {
+	var dir = TestDir("btrci-e2e-lockslots-");
+	string originDir = dir.mkdir("origin.git");
+	string workDir = dir.mkdir("work");
+	string cacheDir = dir.mkdir("cache");
+	string locksDir = dir.mkdir("locks");
+	string m1 = dir.join("m1");
+	string m2 = dir.join("m2");
+
+	initGitRepo(workDir, originDir);
+	string osName = PlatformInfo.currentOs();
+	string arch = PlatformInfo.currentArch();
+	string jobA = f"touch {ShellWords.quote(m1)}; i=0; while [ $i -lt 80 ]; do test -e {ShellWords.quote(m2)} && exit 0; sleep 0.05; i=$((i+1)); done; exit 1";
+	string jobB = f"touch {ShellWords.quote(m2)}; i=0; while [ $i -lt 80 ]; do test -e {ShellWords.quote(m1)} && exit 0; sleep 0.05; i=$((i+1)); done; exit 1";
+	dir.writeFile("work/.github/ci/fleet.toml", "schema = 2\nrepo = \"btr-apps/e2e\"\n\n" + "[jobs.slot-a]\n" + f"run = \"{jobA}\"\n" + f"requires = {{ os = \"{osName}\", arch = \"{arch}\", isolation = \"bare-metal\" }}\n" + "lock_slots = { btrcc-build = 2 }\n" + "resources = { cpus = 1, ram_gib = 1 }\n\n" + "[jobs.slot-b]\n" + f"run = \"{jobB}\"\n" + f"requires = {{ os = \"{osName}\", arch = \"{arch}\", isolation = \"bare-metal\" }}\n" + "lock_slots = { btrcc-build = 2 }\n" + "resources = { cpus = 1, ram_gib = 1 }\n");
+	var repo = GitRepo(workDir);
+	repo.run(["add", "."]);
+	repo.run(["commit", "-qm", "lock_slots test"]);
+
+	Vector<string> env = [
+		f"BTRCI_CACHE_DIR={cacheDir}",
+		f"BTRCI_LOCKS_DIR={locksDir}",
+		"BTRCI_DEVICES=none"
+	];
+	ExecResult res = Process.run(btrciBin(), ["run", "--parallel"], cwd=workDir, environment=env, stdinMode=CHILD_STDIN_NULL);
+	Expect.intEq((long long)res.code, 0LL, "two jobs sharing 2-slot btrcc-build semaphore run concurrently");
+}
+
+int main() { return TestSuite("CliEndToEnd").add("plan run status push and dedupe", testCliPlanRunStatusPushAndDedupe).add("lock and job subcommands", testCliLockAndJobSubcommands).add("wake initrd LUKS exit code 2", testCliWakeInitrdLuksExitCode2).add("exec local remote and btrvm", testCliExecLocalRemoteAndBtrvm).add("parallel lock_slots semaphore", testCliParallelLockSlots).run(); }

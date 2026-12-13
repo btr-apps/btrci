@@ -5,6 +5,7 @@ import Library.System.FileSystem;
 import Library.System.Platform;
 import Library.System.Terminal.Console;
 
+import ./AdhocRunner.btrc;
 import ./CacheResolver.btrc;
 import ./DeviceGraph.btrc;
 import ./Executor.btrc;
@@ -21,7 +22,7 @@ import ./SlotLock.btrc;
 class BtrciCLI {
 	public BtrciCLI() {}
 
-	class string usageText() { return "btrci: let local, remote, container, and VM test passes stand in for CI.\n\n" + "  btrci plan [--target ...] [--cache ...] [--json] [JOB...]\n" + "      show resolved device-graph DAG, dedupe hits, wake hops, targets, and cache mounts\n" + "  btrci wake <node> [--devices PATH] [--timeout SEC] [--unlock-session]\n" + "      wake a remote host via SSH probe, UDP WoL / power hook, and detect initrd LUKS\n" + "  btrci run [--parallel] [--wake] [--cache ...] [--no-cache] [--target ...] [--remote NAME] [--log-dir DIR] [JOB...]\n" + "      execute jobs on a clean tree across local, SSH, Podman, and BTRVM nodes; record passes\n" + "  btrci status [--json]\n" + "      show local and cross-device receipts recorded for HEAD, and publication state\n" + "  btrci publish [--remote NAME]\n" + "      post recorded passes to GitHub as local/<platform>/<job> commit statuses\n" + "  btrci push [--remote NAME] [GIT_PUSH_ARGS...]\n" + "      push holding ref refs/btrci/<sha>, publish all statuses, then run git push\n" + "  btrci lock <name> [--slots N] [--dir DIR] [--no-wait] [--timeout-ms MS] -- <cmd...>\n" + "      run a command holding a named exclusive lock or N-slot semaphore\n" + "  btrci job [NAME=value ...] [--cache-dir DIR] [--no-keep-on-fail] [--log PATH] -- <step> [<step>...]\n" + "      run CI steps in a clean ephemeral clone of HEAD\n\n" + "Manifests: .github/ci/fleet.toml (schema 2), .github/ci/local.json, or ci/local.json.\n" + "Devices:   --devices PATH, $BTRCI_DEVICES, ~/.config/btrci/devices.toml, or /etc/btrci/devices.toml.\n" + "Caches:    --cache default | --cache name1,name2 | --no-cache (or --cache none)."; }
+	class string usageText() { return "btrci: let local, remote, container, and VM test passes stand in for CI.\n\n" + "  btrci plan [--target ...] [--cache ...] [--json] [JOB...]\n" + "      show resolved device-graph DAG, dedupe hits, wake hops, targets, and cache mounts\n" + "  btrci wake <node> [--devices PATH] [--timeout SEC] [--unlock-session]\n" + "      wake a remote host via SSH probe, UDP WoL / power hook, and detect initrd LUKS\n" + "  btrci run [--parallel] [--wake] [--cache ...] [--no-cache] [--target ...] [--remote NAME] [--log-dir DIR] [JOB...]\n" + "      execute jobs on a clean tree across local, SSH, Podman, and BTRVM nodes; record passes\n" + "  btrci exec [--node NAME] [--wake] [--lock NAME]... [--slot NAME=N]... [--log PATH] [--record JOB] [--publish] -- <cmd...>\n" + "      run any command on Mac, PC (SSH), Podman, or BTRVM with locks, slots, logs, and optional status posting\n" + "  btrci status [--json]\n" + "      show local and cross-device receipts recorded for HEAD, and publication state\n" + "  btrci publish [--remote NAME]\n" + "      post recorded passes to GitHub as local/<platform>/<job> commit statuses\n" + "  btrci push [--remote NAME] [GIT_PUSH_ARGS...]\n" + "      push holding ref refs/btrci/<sha>, publish all statuses, then run git push\n" + "  btrci lock <name> [--slots N] [--dir DIR] [--no-wait] [--timeout-ms MS] -- <cmd...>\n" + "      run a command holding a named exclusive lock or N-slot semaphore\n" + "  btrci job [NAME=value ...] [--cache-dir DIR] [--no-keep-on-fail] [--log PATH] -- <step> [<step>...]\n" + "      run CI steps in a clean ephemeral clone of HEAD\n\n" + "Manifests: .github/ci/fleet.toml (schema 2), .github/ci/local.json, or ci/local.json.\n" + "Devices:   --devices PATH, $BTRCI_DEVICES, ~/.config/btrci/devices.toml, or /etc/btrci/devices.toml.\n" + "Caches:    --cache default | --cache name1,name2 | --no-cache (or --cache none)."; }
 
 	class Vector<string> splitCsvValues(Vector<string> rawValues) {
 		Vector<string> result = [];
@@ -470,6 +471,7 @@ class BtrciCLI {
 			if (command == "plan") { return self.cmdPlan(rest); }
 			if (command == "wake") { return self.cmdWake(rest); }
 			if (command == "run") { return self.cmdRun(rest); }
+			if (command == "exec") { return AdhocRunner.runExec(rest); }
 			if (command == "status") { return self.cmdStatus(rest); }
 			if (command == "publish") { return self.cmdPublish(rest); }
 			if (command == "push") { return self.cmdPush(rest); }

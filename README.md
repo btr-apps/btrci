@@ -4,17 +4,20 @@ Source: https://github.com/btr-apps/btrci
 
 Runs CI jobs across your local host, SSH peers, Podman containers, and ephemeral `btrvm` VMs, then posts GitHub commit statuses so GitHub Actions skips jobs you already passed.
 
-`btrci` schedules jobs from `.github/ci/fleet.toml` (schema 2) or legacy `ci/local.json` and `.github/ci/local.json`. It requires only Python 3.11+ standard library modules plus `git`, `gh`, and `ssh`.
+`btrci` schedules jobs from `.github/ci/fleet.toml` (schema 2) or legacy `ci/local.json` and `.github/ci/local.json`, and builds as a native BTRC binary (`btrc-build build`) alongside the legacy Python package during transition. It depends only on `git`, `gh`, and `ssh` at runtime.
 
 ## Commands
 
 ```sh
 btrci plan [--target ...] [--cache ...] [--json] [JOB...]
 btrci wake <node> [--devices PATH] [--timeout SEC] [--unlock-session]
-btrci run [--parallel] [--wake] [--cache ...] [--no-cache] [--target ...] [--remote NAME] [JOB...]
+btrci run [--parallel] [--wake] [--cache ...] [--no-cache] [--target ...] [--remote NAME] [--log-dir DIR] [JOB...]
+btrci exec [--node NAME] [--wake] [--lock NAME]... [--slot NAME=N]... [--log PATH] [--record JOB] [--publish] -- <cmd...>
 btrci status [--json]
 btrci publish [--remote NAME]
 btrci push [--remote NAME] [GIT_PUSH_ARGS...]
+btrci lock <name> [--slots N] [--dir DIR] [--no-wait] [--timeout-ms MS] -- <cmd...>
+btrci job [NAME=value ...] [--cache-dir DIR] [--no-keep-on-fail] [--log PATH] -- <step> [<step>...]
 ```
 
 ## How it works
@@ -23,6 +26,7 @@ btrci push [--remote NAME] [GIT_PUSH_ARGS...]
 - Wakes sleeping hosts on demand (`wake` or `run --wake`) using an SSH probe, UDP Wake-on-LAN (`wake.wol_mac`), or `wake.power_hook`. If a host pauses at stage-1 initrd LUKS unlock (`wake.initrd_ssh_port`), `btrci` exits with code 2 and prints the unlock `ssh -p <port>` command.
 - Attaches declared `[caches.<name>]` explicitly via `--cache default`, `--cache name1,name2`, or `--no-cache` (`--cache none`), mapping them to environment variables, Podman `-v` mounts, or `btrvm run-ephemeral --share` flags.
 - Deduplicates work across rebases, amends, and concurrent runs using content-addressed input digests, shared receipts (`<git-common-dir>/btrci/trees/`, `~/.cache/btrci/receipts/`, `refs/notes/btrci`, optional `--check-github`), and atomic `fcntl.flock` in-flight log attachment.
+- Absorbs standalone lock, slot-semaphore, and clean-clone job scripts: `btrci lock` holds named exclusive locks or N-slot semaphores (such as two-slot `btrcc-build`), `btrci job` runs CI steps in a fresh `--no-hardlinks` clone of `HEAD`, and `btrci exec` runs ad-hoc commands on Mac, Linux PC (SSH), Podman, or `btrvm` with locks, slots, logs, and optional status publishing. Manifest jobs can also declare `lock_slots = { btrcc-build = 2 }`.
 - Stays compatible with existing `local.json` tables, `"light": true` groups, failure retraction, and `refs/btrci/<sha>` holding-ref pushes. Remote resolution checks `--remote`, `github`, the branch's tracking remote, and any `github.com` remote before falling back to `origin`.
 
 ## Device graph
@@ -89,7 +93,10 @@ The Nix flake builds on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`, a
 
 ```sh
 nix run github:btr-apps/btrci -- plan
-btrc-build task test     # pytest suite (BTRCI_DEVICES=none)
+btrc-build build         # compile native BTRC binary (./build/bin/btrci)
+btrc-build test          # BTRC unit and E2E suites
+btrc-build check         # pure-BTRC and format checks
+btrc-build task test     # pytest suite (BTRCI_DEVICES=none; pass BTRCI_BIN=./build/bin/btrci for native parity)
 btrc-build task lint     # ruff check and ruff format --check
 btrc-build task checks   # every flake check
 ```

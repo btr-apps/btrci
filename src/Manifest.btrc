@@ -34,6 +34,7 @@ class JobSpec {
 	public string platform;
 	public Map<string, string> requires;
 	public Vector<string> locks;
+	public Map<string, int> lockSlots;
 	public Map<string, int> resources;
 	public bool light;
 	public string vmImage;
@@ -55,6 +56,7 @@ class JobSpec {
 		self.platform = "";
 		self.requires = {};
 		self.locks = [];
+		self.lockSlots = {};
 		self.resources = {};
 		self.light = false;
 		self.vmImage = "";
@@ -112,6 +114,15 @@ class JobSpec {
 
 	/// Integer resource requirement (such as `cpus`, `ram_gib`, `timeout_min`), or `fallback`.
 	public int resourceInt(string key, int fallback) { return self.resources.contains(key) ? self.resources.get(key) : fallback; }
+
+	/// Concurrency slot limit for `lockName` (defaults to `1` for exclusive locks).
+	public int slotsForLock(string lockName) {
+		if (self.lockSlots.contains(lockName)) {
+			int n = self.lockSlots.get(lockName);
+			return n > 0 ? n : 1;
+		}
+		return 1;
+	}
 }
 
 /// Loaded repository CI manifest (`schema = 1` legacy JSON or `schema = 2` TOML).
@@ -360,6 +371,22 @@ class ManifestLoader {
 			}
 
 			job.locks = ManifestLoader.tomlStringArray(entry, "locks");
+			TOMLTable? lockSlotTable = entry.optionalTable("lock_slots");
+			if (lockSlotTable != null) {
+				for lk in lockSlotTable.keys() {
+					TOMLValue? lv = lockSlotTable.entry(lk);
+					if (lv != null) {
+						int cnt = lv.asInt();
+						if (cnt < 1) {
+							throw f"btrci: {path}: job '{name}' lock_slots.{lk} must be >= 1";
+						}
+						job.lockSlots.put(lk, cnt);
+						if (!job.locks.contains(lk)) {
+							job.locks.push(lk);
+						}
+					}
+				}
+			}
 			TOMLTable? resTable = entry.optionalTable("resources");
 			if (resTable != null) {
 				for rk in resTable.keys() {

@@ -612,7 +612,7 @@ class Scheduler {
 		Map<string, int> hostCpus = {};
 		Map<string, int> hostRam = {};
 		Map<string, int> hostActive = {};
-		Map<string, Vector<string>> hostLocks = {};
+		Map<string, int> hostLockCounts = {};
 		Vector<RunningJobHandle> activeHandles = [];
 
 		while (!pendingOrder.isEmpty() || !activeHandles.isEmpty()) {
@@ -669,10 +669,11 @@ class Scheduler {
 				}
 
 				string hname = hostNode.name;
-				Vector<string> heldLocks = hostLocks.contains(hname) ? hostLocks.get(hname) : [];
 				bool lockConflict = false;
 				for lk in item.job.locks {
-					if (heldLocks.contains(lk)) { lockConflict = true; break; }
+					string lkey = f"{hname}\t{lk}";
+					int heldCount = hostLockCounts.contains(lkey) ? hostLockCounts.get(lkey) : 0;
+					if (heldCount >= item.job.slotsForLock(lk)) { lockConflict = true; break; }
 				}
 				if (lockConflict) {
 					remainingAfterLaunch.push(name);
@@ -691,6 +692,20 @@ class Scheduler {
 					}
 				}
 
+				Vector<SlotLease> crossProcLocks = [];
+				if (hostNode.isLocalHost() && !item.job.locks.isEmpty()) {
+					if (!activeHandles.isEmpty()) {
+						Vector<SlotLease>? maybeLocks = SlotLock.tryAcquireAllWithSlots(item.job.locks, item.job.lockSlots, locksDir);
+						if (maybeLocks == null) {
+							remainingAfterLaunch.push(name);
+							continue;
+						}
+						crossProcLocks = maybeLocks;
+					} else {
+						crossProcLocks = SlotLock.acquireAllWithSlots(item.job.locks, item.job.lockSlots, locksDir);
+					}
+				}
+
 				// Launch!
 				pending.remove(name);
 				launchedAny = true;
@@ -698,6 +713,7 @@ class Scheduler {
 				var lease = InFlightLease(item.inputHash, item.job.capabilityProfile(), item.job.name);
 				LeaseResult lres = lease.acquireOrFollow();
 				if (lres.attached) {
+					SlotLock.closeAll(crossProcLocks);
 					int rc = lres.exitCode;
 					completed.put(name, rc);
 					if (rc != 0) {
@@ -715,17 +731,13 @@ class Scheduler {
 					continue;
 				}
 
-				Vector<SlotLease> crossProcLocks = [];
-				if (hostNode.isLocalHost() && !item.job.locks.isEmpty()) {
-					crossProcLocks = SlotLock.acquireAll(item.job.locks, locksDir);
-				}
-
 				hostActive.put(hname, activeOnHost + 1);
 				hostCpus.put(hname, (hostCpus.contains(hname) ? hostCpus.get(hname) : 0) + needCpus);
 				hostRam.put(hname, (hostRam.contains(hname) ? hostRam.get(hname) : 0) + needRam);
-				if (!hostLocks.contains(hname)) { hostLocks.put(hname, []); }
 				for lk in item.job.locks {
-					if (!hostLocks.get(hname).contains(lk)) { hostLocks.get(hname).push(lk); }
+					string lkey = f"{hname}\t{lk}";
+					int prevCnt = hostLockCounts.contains(lkey) ? hostLockCounts.get(lkey) : 0;
+					hostLockCounts.put(lkey, prevCnt + 1);
 				}
 
 				Console.log(f"btrci: {item.job.name} [{ExecutionPlan.formatRoute(item.path)}]: {item.job.run}");
@@ -788,12 +800,10 @@ class Scheduler {
 					int prevRam = hostRam.contains(hname) ? hostRam.get(hname) : 0;
 					int relRam = h.item.job.resourceInt("ram_gib", 1);
 					hostRam.put(hname, prevRam > relRam ? prevRam - relRam : 0);
-					if (hostLocks.contains(hname)) {
-						Vector<string> kept = [];
-						for lk in hostLocks.get(hname) {
-							if (!h.item.job.locks.contains(lk)) { kept.push(lk); }
-						}
-						hostLocks.put(hname, kept);
+					for lk in h.item.job.locks {
+						string lkey = f"{hname}\t{lk}";
+						int prevCnt = hostLockCounts.contains(lkey) ? hostLockCounts.get(lkey) : 1;
+						hostLockCounts.put(lkey, prevCnt > 1 ? prevCnt - 1 : 0);
 					}
 
 					bool localDirty = false;
