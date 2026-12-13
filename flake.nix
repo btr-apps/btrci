@@ -30,6 +30,7 @@
           btrcPkgs = btrc.packages.${pkgs.stdenv.hostPlatform.system};
         in {
           default = pkgs.mkShell {
+            hardeningDisable = [ "fortify" ];
             packages = [
               btrcPkgs.btrc-build
               btrcPkgs.btrc-format
@@ -73,6 +74,7 @@
           '';
 
           btrc-tests = pkgs.runCommand "btrci-btrc-tests" {
+            hardeningDisable = [ "fortify" ];
             nativeBuildInputs = [
               btrcPkgs.btrc-build
               pkgs.stdenv.cc
