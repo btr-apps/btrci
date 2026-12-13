@@ -1,0 +1,249 @@
+//! GitHub commit status publishing, creator trust verification, querying, retraction, and holding-ref push.
+
+import Library.System.Process;
+import Library.System.Terminal.Console;
+
+import ./GitRepo.btrc;
+import ./ReceiptStore.btrc;
+
+/// GitHub commit status operations and org-aware creator trust checks.
+class GitHubStatuses {
+	/// Returns default trusted owner login(s) for organization-owned repositories.
+	class Vector<string> orgTrustedCreators(string orgLogin) {
+		if (orgLogin == "btr-apps" || orgLogin == "schiffy-os" || orgLogin == "schiffy-gaming" || orgLogin == "schiffy-web") {
+			return ["schiffy91"];
+		}
+		return [];
+	}
+
+	class void addCommaSeparatedLogins(string raw, Vector<string> target) {
+		if (raw.isEmpty()) { return; }
+		for part in Strings.split(raw, ",") {
+			string cleaned = part.trim();
+			if (!cleaned.isEmpty() && !target.contains(cleaned)) {
+				target.push(cleaned);
+			}
+		}
+	}
+
+	/// Returns GitHub logins trusted to author `local/*` commit statuses for `repo`.
+	///
+	/// Organization-owned repositories cannot appear as `.creator.login` on a commit status,
+	/// so known owner organizations automatically trust `schiffy91` unless explicitly overridden.
+	class Vector<string> trustedCreators(string repo, string owner = "", Vector<string> extraCreators = []) {
+		string repoOwner = "";
+		int slash = repo.indexOf("/");
+		if (slash > 0) {
+			repoOwner = repo.substring(0, slash).trim();
+		}
+
+		Vector<string> allowed = [];
+		if (!repoOwner.isEmpty()) {
+			allowed.push(repoOwner);
+		}
+
+		Vector<string> explicitOwners = [];
+		GitHubStatuses.addCommaSeparatedLogins(owner, explicitOwners);
+		for login in explicitOwners {
+			if (!allowed.contains(login)) { allowed.push(login); }
+		}
+		for extra in extraCreators {
+			GitHubStatuses.addCommaSeparatedLogins(extra, allowed);
+		}
+
+		bool allowOrgDefault = explicitOwners.isEmpty() || (explicitOwners.length == 1 && explicitOwners.get(0) == repoOwner);
+		if (allowOrgDefault && !repoOwner.isEmpty()) {
+			for login in GitHubStatuses.orgTrustedCreators(repoOwner) {
+				if (!allowed.contains(login)) { allowed.push(login); }
+			}
+		}
+		allowed.sort();
+		return allowed;
+	}
+
+	/// Filters raw GitHub commit statuses JSON for trusted passing `local/*` contexts.
+	class Vector<string> parsePassedStatuses(string jsonText, string repo, string owner = "", Vector<string> extraCreators = []) {
+		Vector<string> passed = [];
+		if (jsonText.trim().isEmpty()) { return passed; }
+		JSONValue statuses = JSONValue.parse(jsonText);
+		if (statuses.isError() || !statuses.isArray()) { return passed; }
+
+		Vector<string> allowed = GitHubStatuses.trustedCreators(repo, owner, extraCreators);
+		Map<string, string> latestCreatedAt = {};
+		Map<string, long long> latestId = {};
+		Map<string, string> latestState = {};
+		Vector<string> contexts = [];
+		for (int i = 0; i < statuses.length; i++) {
+			JSONValue item = statuses.at(i);
+			if (!item.isObject()) { continue; }
+			if (!item.has("context") || !item.get("context").isString()) { continue; }
+			string context = item.get("context").asString();
+			if (!context.startsWith("local/")) { continue; }
+
+			string login = "";
+			if (item.has("creator") && item.get("creator").isObject()) {
+				JSONValue creator = item.get("creator");
+				if (creator.has("login") && creator.get("login").isString()) {
+					login = creator.get("login").asString();
+				}
+			}
+			if (!allowed.isEmpty() && !allowed.contains(login)) { continue; }
+
+			string createdAt = item.has("created_at") && item.get("created_at").isString() ? item.get("created_at").asString() : "";
+			long long statusId = (item.has("id") && item.get("id").isNumber()) ? (long long)item.get("id").asFloat() : 0LL;
+			string state = item.has("state") && item.get("state").isString() ? item.get("state").asString() : "";
+
+			if (!latestState.contains(context)) {
+				contexts.push(context);
+				latestCreatedAt.put(context, createdAt);
+				latestId.put(context, statusId);
+				latestState.put(context, state);
+			} else {
+				string prevCreated = latestCreatedAt.get(context);
+				long long prevId = latestId.get(context);
+				int cmp = Strings.compare(createdAt, prevCreated);
+				if (cmp > 0 || (cmp == 0 && statusId >= prevId)) {
+					latestCreatedAt.put(context, createdAt);
+					latestId.put(context, statusId);
+					latestState.put(context, state);
+				}
+			}
+		}
+
+		contexts.sort();
+		for ctx in contexts {
+			if (latestState.get(ctx) == "success") {
+				passed.push(ctx);
+			}
+		}
+		return passed;
+	}
+
+	/// Posts a single commit status via `gh api` matching the legacy contract.
+	class void postStatus(string repo, string commit, string context, string state, string description) {
+		string desc = description.length > 140 ? description.substring(0, 140) : description;
+		ExecResult res = Process.run(
+			"gh",
+			[
+			"api",
+			"--method",
+			"POST",
+			f"repos/{repo}/statuses/{commit}",
+			"-f",
+			f"state={state}",
+			"-f",
+			f"context={context}",
+			"-f",
+			f"description={desc}"
+		],
+			stdout=COMMAND_OUTPUT_COLLECT,
+			stderr=COMMAND_OUTPUT_COLLECT,
+			stdinMode=CHILD_STDIN_NULL
+		);
+		if (!res.ok()) {
+			throw f"btrci: could not post {context}: {res.stderr().trim()}";
+		}
+	}
+
+	/// Queries GitHub for trusted passing `local/*` statuses on `commit` (fails soft returning `[]`).
+	class Vector<string> queryPassedStatuses(string repo, string commit, string owner = "", Vector<string> extraCreators = []) {
+		ExecResult res = Process.run("gh", ["api", f"repos/{repo}/commits/{commit}/statuses?per_page=100"], timeoutMilliseconds=10000, stdout=COMMAND_OUTPUT_COLLECT, stderr=COMMAND_OUTPUT_COLLECT, stdinMode=CHILD_STDIN_NULL);
+		if (!res.ok() || res.trimmed().isEmpty()) { return []; }
+		return GitHubStatuses.parsePassedStatuses(res.stdout(), repo, owner, extraCreators);
+	}
+
+	/// Publishes all recorded `local/<platform>/<job>` receipts for `commit`.
+	class Vector<JSONValue> publishCommit(ReceiptStore store, string repoSlug, string commit, string treeHash) {
+		Vector<JSONValue> entries = store.listForCommit(commit, treeHash, true);
+		Vector<JSONValue> publishedEntries = [];
+		for entry in entries {
+			int seconds = ReceiptStore.jsonInt(entry, "seconds", 0);
+			int minutes = (seconds + 30) / 60;
+			if (minutes < 1) { minutes = 1; }
+			string coldTag = ReceiptStore.jsonStr(entry, "cache_mode") == "none" ? " (cold)" : "";
+			string host = ReceiptStore.jsonStr(entry, "host", "local");
+			string context = ReceiptStore.jsonStr(entry, "context");
+			string jobName = ReceiptStore.jsonStr(entry, "job");
+			string desc = f"passed on {host} in {minutes} min{coldTag}";
+
+			GitHubStatuses.postStatus(repoSlug, commit, context, "success", desc);
+
+			JSONValue pubObj = (entry.has("published") && entry.get("published").isObject()) ? entry.get("published") : JSONValue.makeObject();
+			pubObj.set(commit, JSONValue.makeIntegral((double)DateTime.nowUtc().toUnix()));
+			entry.set("published", pubObj);
+			store.updateTreeReceipt(treeHash, jobName, entry);
+			publishedEntries.push(entry);
+			Console.log(f"btrci: posted {context}");
+			Console.flush();
+		}
+		return publishedEntries;
+	}
+
+	/// Posts `failure` on every commit where a now-failing job had been published.
+	class void retractPublished(string repoSlug, JSONValue earlier, string hostName) {
+		if (!earlier.has("published") || !earlier.get("published").isObject()) { return; }
+		JSONValue pubObj = earlier.get("published");
+		string context = ReceiptStore.jsonStr(earlier, "context");
+		for publishedCommit in pubObj.keys() {
+			GitHubStatuses.postStatus(repoSlug, publishedCommit, context, "failure", f"failed on {hostName} after an earlier local pass");
+		}
+	}
+
+	class string inferRemoteFromPushArgs(GitRepo gitRepo, Vector<string> pushArgs) {
+		Vector<string> remotes = gitRepo.remotes();
+		for arg in pushArgs {
+			if (arg.startsWith("-")) { continue; }
+			if (remotes.contains(arg)) { return arg; }
+			break;
+		}
+		return "";
+	}
+
+	/// Pushes holding ref `refs/btrci/<sha>`, publishes statuses, deletes holding ref, then runs `git push`.
+	class int pushCommit(GitRepo gitRepo, ReceiptStore store, string preferredRemote, Vector<string> pushArgs) {
+		string commit = gitRepo.head();
+		string treeHash = gitRepo.tree(commit);
+		Vector<JSONValue> entries = store.listForCommit(commit, treeHash, true);
+		string argRemote = GitHubStatuses.inferRemoteFromPushArgs(gitRepo, pushArgs);
+		string remoteHint = !preferredRemote.isEmpty() ? preferredRemote : argRemote;
+
+		if (entries.isEmpty()) {
+			string shortSha = commit.length >= 12 ? commit.substring(0, 12) : commit;
+			Console.log(f"btrci: nothing is recorded for {shortSha}; pushing as it is");
+			Console.flush();
+			Vector<string> finalArgs = ["push"];
+			if (!preferredRemote.isEmpty() && argRemote.isEmpty()) {
+				finalArgs.push(preferredRemote);
+			}
+			for a in pushArgs {
+				finalArgs.push(a);
+			}
+			return Process.run("git", finalArgs, cwd=gitRepo.root(), stdout=COMMAND_OUTPUT_STREAM, stderr=COMMAND_OUTPUT_STREAM, stdinMode=CHILD_STDIN_NULL).code;
+		}
+
+		GitRemote detected = gitRepo.detectGitHubRemote(remoteHint);
+		string held = f"refs/btrci/{commit}";
+		gitRepo.run(["push", "--quiet", detected.name, f"{commit}:{held}"]);
+		try {
+			GitHubStatuses.publishCommit(store, detected.repoSlug, commit, treeHash);
+		} finally {
+			gitRepo.run(["push", "--quiet", detected.name, f":{held}"], false);
+		}
+
+		Vector<string> finalArgs = ["push"];
+		if (argRemote.isEmpty() && (!preferredRemote.isEmpty() || detected.name != "origin")) {
+			Vector<string> flags = [];
+			Vector<string> positionals = [];
+			for a in pushArgs {
+				if (a.startsWith("-")) { flags.push(a); }
+				else { positionals.push(a); }
+			}
+			for f in flags { finalArgs.push(f); }
+			finalArgs.push(detected.name);
+			for p in positionals { finalArgs.push(p); }
+		} else {
+			for a in pushArgs { finalArgs.push(a); }
+		}
+		return Process.run("git", finalArgs, cwd=gitRepo.root(), stdout=COMMAND_OUTPUT_STREAM, stderr=COMMAND_OUTPUT_STREAM, stdinMode=CHILD_STDIN_NULL).code;
+	}
+}

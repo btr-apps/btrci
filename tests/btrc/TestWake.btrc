@@ -1,0 +1,119 @@
+//! Unit tests for `WakeOnLan` magic packets and `HostWake` (using fake transport + real loopback TCP).
+
+import Library.Net.Sockets;
+import Library.System.Process;
+import Library.Testing;
+
+import btrci.DeviceGraph;
+import btrci.HostWake;
+import btrci.WakeOnLan;
+
+class FakeWakeTransport implements IWakeTransport {
+	public int sshProbeCount;
+	public int sshReadyAt;
+	public int tcpOpenPort;
+	public Vector<string> events;
+
+	public FakeWakeTransport(int sshReadyAt = 1, int tcpOpenPort = 22) {
+		self.sshProbeCount = 0;
+		self.sshReadyAt = sshReadyAt;
+		self.tcpOpenPort = tcpOpenPort;
+		self.events = [];
+	}
+
+	public bool probeSsh(DeviceNode node, Vector<DeviceNode> jumpHosts, int timeoutSec) {
+		self.sshProbeCount = self.sshProbeCount + 1;
+		return self.sshReadyAt > 0 && self.sshProbeCount >= self.sshReadyAt;
+	}
+
+	public bool probeTcp(string host, int port, int timeoutMs) { return port == self.tcpOpenPort; }
+
+	public bool sendWol(string mac, string broadcast, int port, string unicastHost) {
+		self.events.push(f"wol:{mac}");
+		return true;
+	}
+
+	public ExecResult runPowerHook(DeviceNode node) {
+		self.events.push(f"hook:{node.name}");
+		return ExecResult(0, "ok", "", node.wake.powerHook);
+	}
+
+	public bool unlockSession(DeviceNode node, Vector<DeviceNode> jumpHosts) {
+		self.events.push(f"unlock:{node.name}");
+		return true;
+	}
+
+	public void sleepMillis(int milliseconds) {}
+}
+
+void testMagicPacketAndValidation() {
+	Bytes pkt = WakeOnLan.buildMagicPacket("aa:bb:cc:dd:ee:ff");
+	Expect.intEq((long long)pkt.length, 102LL, "102-byte magic packet");
+	Bytes pktDash = WakeOnLan.buildMagicPacket("AA-BB-CC-DD-EE-FF");
+	Expect.strEq(pkt.toHex(), pktDash.toHex(), "case and separator normalized");
+	Expect.isTrue(pkt.toHex().startsWith("ffffffffffffaabbccddeeff"), "6x FF + MAC prefix");
+
+	bool threw = false;
+	try {
+		WakeOnLan.buildMagicPacket("not-a-mac");
+	} catch (string _) {
+		threw = true;
+	}
+	Expect.isTrue(threw, "invalid MAC rejected");
+}
+
+void testAlreadyAwakeSkipsWol() {
+	var node = DeviceNode("FRACTAL-NORTH", "host");
+	node.transport = "ssh://agent@192.168.50.67";
+	node.wake.wolMac = "aa:bb:cc:dd:ee:ff";
+
+	var fake = FakeWakeTransport(1, 22);
+	var waker = HostWake(fake);
+	WakeResult res = waker.wakeNode(node);
+	Expect.strEq(res.state, "already-awake", "already awake state");
+	Expect.isTrue(res.ready(), "ready true");
+	Expect.intEq((long long)fake.events.length, 0LL, "no WoL sent");
+}
+
+void testWolAndPowerHookThenSshPoll() {
+	var node = DeviceNode("FRACTAL-NORTH", "host");
+	node.transport = "ssh://agent@192.168.50.67";
+	node.wake.wolMac = "aa:bb:cc:dd:ee:ff";
+	node.wake.broadcast = "192.168.50.255";
+	node.wake.powerHook = "echo power-on";
+	node.wake.initrdSshPort = 2222;
+
+	var fake = FakeWakeTransport(2, 22);
+	var waker = HostWake(fake);
+	WakeResult res = waker.wakeNode(node, 10, 10);
+	Expect.strEq(res.state, "woken", "woken state");
+	Expect.isTrue(res.wolSent, "wolSent true");
+	Expect.isTrue(res.powerHookRan, "powerHookRan true");
+	Expect.intEq((long long)fake.events.length, 2LL, "wol + hook recorded");
+	Expect.strEq(fake.events.get(0), "wol:aa:bb:cc:dd:ee:ff", "wol event");
+	Expect.strEq(fake.events.get(1), "hook:FRACTAL-NORTH", "hook event");
+}
+
+void testInitrdLuksDetectedViaRealLoopbackTcp() {
+	TCPListener initrdServer = TCPListener.listen(IPv4Address.loopback(), 0);
+	int initrdPort = initrdServer.port();
+	try {
+		var transport = SystemWakeTransport();
+		Expect.isTrue(transport.probeTcp("127.0.0.1", initrdPort, 1000), "real loopback TCP port detected");
+
+		var node = DeviceNode("FRACTAL-NORTH", "host");
+		node.transport = "ssh://agent@127.0.0.1:1";
+		node.wake.initrdSshPort = initrdPort;
+
+		var fakeSshDown = FakeWakeTransport(0, initrdPort);
+		var waker = HostWake(fakeSshDown);
+		WakeResult res = waker.wakeNode(node, 2, 10);
+		Expect.strEq(res.state, "initrd-luks-locked", "initrd state detected");
+		Expect.intEq((long long)res.exitCode(), 2LL, "exit code 2 for initrd LUKS");
+		Expect.contains(res.message, f"ssh -p {initrdPort} root@127.0.0.1", "unlock command printed");
+	} finally {
+		initrdServer.close();
+	}
+}
+
+int main() { return TestSuite("Wake").add("magic packet and validation", testMagicPacketAndValidation).add("already awake skips WoL", testAlreadyAwakeSkipsWol).add("WoL and power hook then SSH poll", testWolAndPowerHookThenSshPoll).add("initrd LUKS detected via real loopback TCP", testInitrdLuksDetectedViaRealLoopbackTcp).run(); }

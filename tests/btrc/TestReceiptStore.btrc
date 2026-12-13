@@ -1,0 +1,131 @@
+//! Unit tests for `DigestCalculator`, `ReceiptStore`, and `InFlightLease`.
+
+import Library.System.FileSystem;
+import Library.Testing;
+
+import btrci.CacheResolver;
+import btrci.DeviceGraph;
+import btrci.GitRepo;
+import btrci.Manifest;
+import btrci.ReceiptStore;
+
+void initRepo(GitRepo repo) {
+	repo.run(["init", "-q"]);
+	repo.run(["config", "user.name", "tester"]);
+	repo.run(["config", "user.email", "tester@example.invalid"]);
+	repo.run(["config", "commit.gpgsign", "false"]);
+}
+
+void testDigestInvalidationDimensions() {
+	var dir = TestDir("btrci-digest-");
+	var manifest = Manifest(2, dir.join("fleet.toml"), "owner/repo", "owner");
+	var emptyAtt = CacheAttachments("default");
+
+	var winJob = JobSpec("win", "pytest");
+	winJob.requires.put("os", "windows");
+	winJob.requires.put("arch", "x86_64");
+
+	var vm1 = DeviceNode("vm", "btrvm");
+	vm1.parent = "fn";
+	vm1.vmDir = "/vms/w";
+	vm1.checkpoint = "ready";
+	vm1.checkpointDigest = "sha256:aaa";
+
+	var vm2 = DeviceNode("vm", "btrvm");
+	vm2.parent = "fn";
+	vm2.vmDir = "/vms/w";
+	vm2.checkpoint = "ready";
+	vm2.checkpointDigest = "sha256:bbb";
+
+	InputDigest d1 = DigestCalculator.compute(manifest, winJob, vm1, "t1", emptyAtt);
+	InputDigest d2 = DigestCalculator.compute(manifest, winJob, vm2, "t1", emptyAtt);
+	Expect.strNe(d1.digest, d2.digest, "checkpoint digest change invalidates input digest");
+	Expect.intEq((long long)d1.digest.length, 64LL, "SHA-256 hex digest length");
+
+	var podJob = JobSpec("lin", "pytest");
+	podJob.requires.put("os", "linux");
+	podJob.requires.put("arch", "x86_64");
+
+	var pod1 = DeviceNode("pod", "podman");
+	pod1.parent = "fn";
+	pod1.image = "dev:latest";
+	pod1.imageDigest = "sha256:111";
+
+	var pod2 = DeviceNode("pod", "podman");
+	pod2.parent = "fn";
+	pod2.image = "dev:latest";
+	pod2.imageDigest = "sha256:222";
+
+	InputDigest p1 = DigestCalculator.compute(manifest, podJob, pod1, "t1", emptyAtt);
+	InputDigest p2 = DigestCalculator.compute(manifest, podJob, pod2, "t1", emptyAtt);
+	Expect.strNe(p1.digest, p2.digest, "container image digest change invalidates input digest");
+}
+
+void testReceiptStoreThreeLayersAndForget() {
+	var dir = TestDir("btrci-receipts-");
+	string repoDir = dir.mkdir("work");
+	string sharedDir = dir.mkdir("shared-receipts");
+	var repo = GitRepo(repoDir);
+	initRepo(repo);
+
+	dir.writeFile("work/src/App.btrc", "int main() { return 0; }\n");
+	dir.writeFile("work/docs/notes.md", "v1\n");
+	dir.writeFile("work/.github/ci/fleet.toml", "schema = 2\nrepo = \"btr-apps/demo\"\n\n[jobs.scoped]\nrun = \"true\"\ninputs = [\"src/**\"]\nrequires = { os = \"macos\", arch = \"arm64\" }\n");
+	repo.run(["add", "."]);
+	repo.run(["commit", "-qm", "initial"]);
+
+	Manifest manifest = ManifestLoader.discover(repoDir);
+	JobSpec job = manifest.jobs.get("scoped");
+	DeviceNode node = DeviceGraphLoader.defaultLocal().nodes.get(DeviceGraphLoader.defaultLocal().localNode);
+	var emptyAtt = CacheAttachments("default");
+
+	string sha1 = repo.head();
+	string tree1 = repo.tree(sha1);
+	InputDigest dig1 = DigestCalculator.compute(manifest, job, node, tree1, emptyAtt, repo, sha1);
+	Expect.strEq(dig1.inputsMode, "scoped", "scoped inputs mode");
+
+	var store = ReceiptStore(repo, sharedDir);
+	store.recordPass(sha1, tree1, job, "macos-arm64", node.name, node.name, 3, dig1.digest, dig1.inputsMode, emptyAtt, true);
+
+	DedupeHit? hit1 = store.lookupDedupe(sha1, tree1, job, "macos-arm64", dig1.digest, dig1.inputsMode, "default");
+	if (hit1 == null) { Expect.fail("repo-tree dedupe hit expected"); return; }
+	Expect.strEq(hit1.source, "repo-tree", "hits repo-tree first");
+
+	// Change unrelated docs/notes.md: tree hash changes, but scoped digest stays identical -> hits shared-index!
+	dir.writeFile("work/docs/notes.md", "v2\n");
+	repo.run(["add", "docs/notes.md"]);
+	repo.run(["commit", "-qm", "docs only"]);
+	string sha2 = repo.head();
+	string tree2 = repo.tree(sha2);
+	InputDigest dig2 = DigestCalculator.compute(manifest, job, node, tree2, emptyAtt, repo, sha2);
+	Expect.strEq(dig1.digest, dig2.digest, "docs-only change keeps scoped digest identical");
+
+	DedupeHit? hit2 = store.lookupDedupe(sha2, tree2, job, "macos-arm64", dig2.digest, dig2.inputsMode, "default");
+	if (hit2 == null) { Expect.fail("shared-index dedupe hit expected"); return; }
+	Expect.strEq(hit2.source, "shared-index", "hits shared-index on new tree");
+
+	// Forgetting removes both repo-tree and shared-index receipts
+	JSONValue? forgotten = store.forget(tree1, job.name, dig1.digest);
+	Expect.isTrue(forgotten != null, "forget returns prior receipt");
+	Expect.isFalse(FileSystem.isFile(store.treeReceiptPath(tree1, job.name)), "tree receipt deleted");
+	Expect.isFalse(FileSystem.isFile(store.sharedReceiptPath(dig1.digest)), "shared receipt deleted");
+}
+
+void testInFlightLeaseCrashRecovery() {
+	var dir = TestDir("btrci-lease-");
+	string leasesDir = dir.mkdir("leases");
+	var lease = InFlightLease("deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "os=linux", "crashy", leasesDir);
+	// Simulate crashed owner leaving status=running after OS released lock
+	FileSystem.writeText(lease.metaPath, f"{{\"status\":\"running\",\"pid\":999999,\"log_path\":\"{lease.logPath}\"}}\n");
+
+	LeaseResult res = lease.acquireOrFollow();
+	Expect.isFalse(res.attached, "takes ownership after crashed holder");
+	lease.finish(0);
+
+	JSONValue? meta = ReceiptStore.readJsonFile(lease.metaPath);
+	if (meta == null) { Expect.fail("finished meta file missing"); return; }
+	Expect.strEq(ReceiptStore.jsonStr(meta, "status"), "done", "status updated to done");
+	Expect.intEq((long long)ReceiptStore.jsonInt(meta, "exit_code", -1), 0LL, "exit code recorded");
+}
+
+int main() { return TestSuite("ReceiptStore").add("digest invalidation dimensions", testDigestInvalidationDimensions).add("receipt store three layers and forget", testReceiptStoreThreeLayersAndForget).add("in-flight lease crash recovery", testInFlightLeaseCrashRecovery).run(); }

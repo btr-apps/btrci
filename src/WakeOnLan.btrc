@@ -1,0 +1,50 @@
+//! Wake-on-LAN magic packet construction and UDP broadcast transmission.
+
+/// Builds and sends 102-byte Wake-on-LAN magic packets.
+class WakeOnLan {
+	/// Parses a MAC address separated by `:`, `-`, `.`, or bare 12 hex digits into 6 bytes.
+	class Bytes? parseMac(string mac) {
+		var hex = StringBuilder();
+		for ch in mac.trim() {
+			if (ch == ':' || ch == '-' || ch == '.') { continue; }
+			if (Bytes.hexValue(ch) < 0) { return null; }
+			hex.appendChar(ch);
+		}
+		string cleaned = hex.toString();
+		if (cleaned.length != 12) { return null; }
+		Bytes? parsed = Bytes.fromHex(cleaned);
+		if (parsed == null || parsed.length != 6) { return null; }
+		return parsed;
+	}
+
+	/// Builds a 102-byte Wake-on-LAN magic packet (6x `0xFF` followed by 16x MAC).
+	class Bytes buildMagicPacket(string mac) {
+		Bytes? addr = WakeOnLan.parseMac(mac);
+		if (addr == null) {
+			throw f"btrci: invalid MAC address '{mac}'";
+		}
+		var packet = Bytes();
+		packet.reserve(102);
+		for (int i = 0; i < 6; i++) {
+			packet.push(0xFF);
+		}
+		for (int repeat = 0; repeat < 16; repeat++) {
+			packet.appendBytes(addr);
+		}
+		return packet;
+	}
+
+	/// Sends `packet` as a UDP broadcast datagram to `ipv4Address:port` (and optionally `unicastHost`).
+	class bool send(string ipv4Address, int port, Bytes packet, string unicastHost = "") {
+		if (ipv4Address.isEmpty() || port <= 0 || port > 65535 || packet.isEmpty()) {
+			return false;
+		}
+		string hex = packet.toHex();
+		int sent = btrciWolSendHexPacket(ipv4Address, port, hex);
+		bool ok = sent == packet.length;
+		if (!unicastHost.isEmpty() && unicastHost != ipv4Address) {
+			btrciWolSendHexPacket(unicastHost, port, hex);
+		}
+		return ok;
+	}
+}

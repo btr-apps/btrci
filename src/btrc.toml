@@ -9,4 +9,16 @@ exports = [
 	"GitRepo",
 	"DeviceGraph",
 	"CacheResolver",
+	"ReceiptStore",
+	"GitHubStatuses",
+	"WakeOnLan",
+	"HostWake",
 ]
+
+[[native.bindings]]
+module = "WakeOnLan"
+header = "native/WolSocket.h"
+language = "c"
+standard = "c11"
+symbols = ["btrciWolSendHexPacket"]
+read-only-borrows = ["btrciWolSendHexPacket.ipv4Address", "btrciWolSendHexPacket.hexPayload"]

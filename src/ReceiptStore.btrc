@@ -1,0 +1,566 @@
+//! Three-layer deduplication: SHA-256 input digests, shared/repo/notes receipts, and in-flight leases.
+
+import Library.Crypto.Hash;
+import Library.System.FileSystem;
+import Library.System.FileSystem.FileSystemHandles;
+import Library.System.Platform;
+import Library.System.Terminal.Console;
+
+import ./CacheResolver.btrc;
+import ./DeviceGraph.btrc;
+import ./GitRepo.btrc;
+import ./Manifest.btrc;
+import ./PlatformInfo.btrc;
+
+/// Computed content-addressed SHA-256 input digest and mode (`scoped` or `full-tree`).
+class InputDigest {
+	public string digest;
+	public string inputsMode;
+
+	public InputDigest(string digest, string inputsMode) {
+		self.digest = digest;
+		self.inputsMode = inputsMode;
+	}
+}
+
+/// Computes deterministic SHA-256 job input digests across source, env, image/checkpoint, and caches.
+class DigestCalculator {
+	class InputDigest compute(Manifest manifest, JobSpec job, DeviceNode node, string treeHash, CacheAttachments attachments, GitRepo? gitRepo = null, string commit = "HEAD", Map<string, string>? envOverride = null) {
+		JSONValue payload = JSONValue.makeObject();
+
+		// Keys inserted in lexicographic order so `stringify()` matches canonical JSON.
+		payload.set("cache_mode", JSONValue.makeString(attachments.cacheMode));
+		JSONValue cachesArr = JSONValue.makeArray();
+		for item in attachments.caches {
+			JSONValue row = JSONValue.makeArray();
+			row.push(JSONValue.makeString(item.spec.name));
+			row.push(JSONValue.makeString(item.spec.scope));
+			row.push(JSONValue.makeString(item.resolvedKey));
+			row.push(JSONValue.makeString(item.spec.url));
+			cachesArr.push(row);
+		}
+		payload.set("caches", cachesArr);
+		string containerDigest = "";
+		if (node.kind == "podman") {
+			containerDigest = !node.imageDigest.isEmpty() ? node.imageDigest : node.image;
+		}
+		payload.set("container_image_digest", JSONValue.makeString(containerDigest));
+		JSONValue envObj = JSONValue.makeObject();
+		Vector<string> sortedEnvKeys = job.envAllowlist.sorted();
+		for key in sortedEnvKeys {
+			string val = "";
+			if (envOverride != null) {
+				val = envOverride.contains(key) ? envOverride.get(key) : "";
+			} else {
+				val = Environment.get(key, "");
+			}
+			envObj.set(key, JSONValue.makeString(val));
+		}
+		payload.set("env", envObj);
+		payload.set("job", JSONValue.makeString(job.name));
+		payload.set("max_ui_waivers", job.hasMaxUiWaivers ? JSONValue.makeInt(job.maxUiWaivers) : JSONValue.makeNull());
+		payload.set("platform", JSONValue.makeString(job.effectivePlatform(node.platformLabel())));
+		payload.set("profile", JSONValue.makeString(job.capabilityProfile()));
+		payload.set("run", JSONValue.makeString(job.run));
+		string inputsMode = "full-tree";
+		JSONValue sourceObj = JSONValue.makeObject();
+		if (!job.inputs.isEmpty() && gitRepo != null) {
+			string manifestRel = manifest.relativePath(gitRepo.root());
+			Vector<TreeEntry> scoped = gitRepo.scopedTreeEntries(job.inputs, commit, [manifestRel]);
+			JSONValue filesArr = JSONValue.makeArray();
+			for entry in scoped {
+				JSONValue row = JSONValue.makeArray();
+				row.push(JSONValue.makeString(entry.path));
+				row.push(JSONValue.makeString(entry.mode));
+				row.push(JSONValue.makeString(entry.blob));
+				filesArr.push(row);
+			}
+			sourceObj.set("files", filesArr);
+			sourceObj.set("mode", JSONValue.makeString("scoped"));
+			JSONValue patsArr = JSONValue.makeArray();
+			for pat in job.inputs {
+				patsArr.push(JSONValue.makeString(pat));
+			}
+			sourceObj.set("patterns", patsArr);
+			inputsMode = "scoped";
+		} else {
+			sourceObj.set("mode", JSONValue.makeString("full-tree"));
+			sourceObj.set("tree", JSONValue.makeString(treeHash));
+		}
+		payload.set("source", sourceObj);
+		string vmCheckpoint = "";
+		if (node.kind == "btrvm") {
+			if (!node.checkpointDigest.isEmpty()) { vmCheckpoint = node.checkpointDigest; }
+			else if (!job.checkpoint.isEmpty()) { vmCheckpoint = job.checkpoint; }
+			else { vmCheckpoint = node.checkpoint; }
+		}
+		payload.set("vm_checkpoint_digest", JSONValue.makeString(vmCheckpoint));
+		payload.set("vm_image", JSONValue.makeString(!job.vmImage.isEmpty() ? job.vmImage : node.vmImage));
+		return InputDigest(SHA256.digest(payload.stringify()), inputsMode);
+	}
+}
+
+/// A matched receipt from repo-tree, shared-index, git-notes, or github-status.
+class DedupeHit {
+	public string source;
+	public JSONValue receipt;
+
+	public DedupeHit(string source, JSONValue receipt) {
+		self.source = source;
+		self.receipt = receipt;
+	}
+}
+
+/// Reads and writes pass receipts across repo tree dir, shared index, and git notes.
+class ReceiptStore {
+	public GitRepo gitRepo;
+	public string sharedRoot;
+
+	public ReceiptStore(GitRepo gitRepo, string sharedRoot = "") {
+		self.gitRepo = gitRepo;
+		self.sharedRoot = sharedRoot.isEmpty() ? PlatformInfo.defaultReceiptsDir() : PlatformInfo.expandUser(sharedRoot);
+	}
+
+	/// Maps a job name to a safe `<name>.json` filename.
+	class string sanitizeJobFilename(string jobName) {
+		var out = StringBuilder();
+		for ch in jobName {
+			bool ok = Strings.isAlnum(ch) || ch == '.' || ch == '_' || ch == '-';
+			out.appendChar(ok ? ch : '_');
+		}
+		out.append(".json");
+		return out.toString();
+	}
+
+	/// Directory holding pass receipts for `treeHash` inside `<git-common-dir>/btrci/trees/`.
+	public string treeDir(string treeHash) { return PathTools.join(PathTools.join(PathTools.join(self.gitRepo.commonDir(), "btrci"), "trees"), treeHash); }
+
+	/// Path to a job's receipt file under `treeDir(treeHash)`.
+	public string treeReceiptPath(string treeHash, string jobName) { return PathTools.join(self.treeDir(treeHash), ReceiptStore.sanitizeJobFilename(jobName)); }
+
+	/// Path to a content-addressed receipt under `~/.cache/btrci/receipts/`.
+	public string sharedReceiptPath(string inputHash) { return PathTools.join(self.sharedRoot, f"{inputHash}.json"); }
+
+	class JSONValue? readJsonFile(string path) {
+		if (!FileSystem.isFile(path)) { return null; }
+		string content = FileSystem.readText(path);
+		if (content.trim().isEmpty()) { return null; }
+		JSONValue parsed = JSONValue.parse(content);
+		if (parsed.isError() || !parsed.isObject()) { return null; }
+		return parsed;
+	}
+
+	class void writeJsonAtomic(string path, JSONValue doc) {
+		string parent = PathTools.dirname(path);
+		if (!parent.isEmpty() && !FileSystem.isDir(parent)) {
+			FileSystem.mkdirp(parent, 0o755);
+		}
+		string tmp = f"{path}.{Platform.pid()}.tmp";
+		FileSystem.writeText(tmp, doc.document(2));
+		FileSystem.rename(tmp, path);
+	}
+
+	class string jsonStr(JSONValue obj, string key, string fallback = "") {
+		if (!obj.has(key)) { return fallback; }
+		JSONValue v = obj.get(key);
+		return v.isString() ? v.asString() : fallback;
+	}
+
+	class int jsonInt(JSONValue obj, string key, int fallback = 0) {
+		if (!obj.has(key)) { return fallback; }
+		JSONValue v = obj.get(key);
+		return v.isNumber() ? v.asInt() : fallback;
+	}
+
+	/// Reads all valid receipt objects under `treeDir(treeHash)`.
+	public Vector<JSONValue> readTreeReceipts(string treeHash) {
+		Vector<JSONValue> out = [];
+		string folder = self.treeDir(treeHash);
+		if (!FileSystem.isDir(folder)) { return out; }
+		Vector<string> names = FileSystem.listDir(folder).sorted();
+		for name in names {
+			if (!name.endsWith(".json")) { continue; }
+			JSONValue? doc = ReceiptStore.readJsonFile(PathTools.join(folder, name));
+			if (doc != null) { out.push(doc); }
+		}
+		return out;
+	}
+
+	/// Reads `refs/notes/btrci` receipts on `commit` and any sibling commit sharing `treeHash`.
+	public Vector<JSONValue> readNotesReceipts(string commit, string treeHash) {
+		Vector<string> commits = [commit];
+		for other in self.gitRepo.commitsWithTree(treeHash) {
+			if (!commits.contains(other)) { commits.push(other); }
+		}
+		Vector<JSONValue> found = [];
+		Vector<string> seenKeys = [];
+		for sha in commits {
+			for item in self.gitRepo.readNotes(sha) {
+				string key = f"{ReceiptStore.jsonStr(item, "context")}|{ReceiptStore.jsonStr(item, "input_hash")}";
+				if (!seenKeys.contains(key)) {
+					seenKeys.push(key);
+					found.push(item);
+				}
+			}
+		}
+		return found;
+	}
+
+	/// Lists receipts recorded for `treeHash`, merging cross-device git notes, sorted by context.
+	public Vector<JSONValue> listForCommit(string commit, string treeHash, bool includeNotes = true) {
+		Map<string, JSONValue> byCtx = {};
+		Vector<string> contexts = [];
+		for entry in self.readTreeReceipts(treeHash) {
+			string ctx = ReceiptStore.jsonStr(entry, "context", ReceiptStore.jsonStr(entry, "job"));
+			if (!ctx.isEmpty()) {
+				if (!byCtx.contains(ctx)) { contexts.push(ctx); }
+				byCtx.put(ctx, entry);
+			}
+		}
+		if (includeNotes) {
+			for entry in self.readNotesReceipts(commit, treeHash) {
+				if (ReceiptStore.jsonStr(entry, "status", "passed") != "passed") { continue; }
+				string ctx = ReceiptStore.jsonStr(entry, "context", ReceiptStore.jsonStr(entry, "job"));
+				if (!ctx.isEmpty() && !byCtx.contains(ctx)) {
+					if (!entry.has("published") || !entry.get("published").isObject()) {
+						entry.set("published", JSONValue.makeObject());
+					}
+					contexts.push(ctx);
+					byCtx.put(ctx, entry);
+				}
+			}
+		}
+		contexts.sort();
+		Vector<JSONValue> ordered = [];
+		for ctx in contexts {
+			ordered.push(byCtx.get(ctx));
+		}
+		return ordered;
+	}
+
+	class bool receiptMatches(JSONValue doc, string inputHash, string profile, string treeHash, string run, string context, string inputsMode, string cacheMode) {
+		if (ReceiptStore.jsonStr(doc, "status", "passed") != "passed") { return false; }
+		if (doc.has("input_hash")) {
+			return ReceiptStore.jsonStr(doc, "input_hash") == inputHash && ReceiptStore.jsonStr(doc, "profile", profile) == profile;
+		}
+		return inputsMode == "full-tree" && cacheMode == "default" && ReceiptStore.jsonStr(doc, "tree") == treeHash && ReceiptStore.jsonStr(doc, "run") == run && ReceiptStore.jsonStr(doc, "context") == context;
+	}
+
+	/// Checks repo-tree, shared-index, git-notes, and optional GitHub statuses for a dedupe hit.
+	public DedupeHit? lookupDedupe(string commit, string treeHash, JobSpec job, string resolvedPlatform, string inputHash, string inputsMode, string cacheMode, Map<string, Vector<string>>? githubPassedByCommit = null) {
+		string profile = job.capabilityProfile();
+		string context = job.contextFor(resolvedPlatform);
+
+		// 1. Repo-local tree receipt
+		JSONValue? localDoc = ReceiptStore.readJsonFile(self.treeReceiptPath(treeHash, job.name));
+		if (localDoc != null && ReceiptStore.receiptMatches(localDoc, inputHash, profile, treeHash, job.run, context, inputsMode, cacheMode)) {
+			return DedupeHit("repo-tree", localDoc);
+		}
+
+		// 2. Shared content-addressed receipt index
+		JSONValue? sharedDoc = ReceiptStore.readJsonFile(self.sharedReceiptPath(inputHash));
+		if (sharedDoc != null && ReceiptStore.jsonStr(sharedDoc, "status", "passed") == "passed" && ReceiptStore.jsonStr(sharedDoc, "input_hash") == inputHash && ReceiptStore.jsonStr(sharedDoc, "profile") == profile) {
+			return DedupeHit("shared-index", sharedDoc);
+		}
+
+		// 3. Git notes on HEAD or same-tree commits
+		for note in self.readNotesReceipts(commit, treeHash) {
+			if (ReceiptStore.receiptMatches(note, inputHash, profile, treeHash, job.run, context, inputsMode, cacheMode)) {
+				return DedupeHit("git-notes", note);
+			}
+		}
+
+		// 4. Optional GitHub commit statuses on matching tree hash (full-tree strict only)
+		if (githubPassedByCommit != null && inputsMode == "full-tree") {
+			Vector<string> commits = [commit];
+			for other in self.gitRepo.commitsWithTree(treeHash) {
+				if (!commits.contains(other)) { commits.push(other); }
+			}
+			for sha in commits {
+				if (githubPassedByCommit.contains(sha) && githubPassedByCommit.get(sha).contains(context)) {
+					long long now = DateTime.nowUtc().toUnix();
+					JSONValue synthetic = JSONValue.makeObject();
+					synthetic.set("status", JSONValue.makeString("passed"));
+					synthetic.set("commit", JSONValue.makeString(sha));
+					synthetic.set("tree", JSONValue.makeString(treeHash));
+					synthetic.set("job", JSONValue.makeString(job.name));
+					synthetic.set("platform", JSONValue.makeString(resolvedPlatform));
+					synthetic.set("context", JSONValue.makeString(context));
+					synthetic.set("host", JSONValue.makeString("github"));
+					synthetic.set("run", JSONValue.makeString(job.run));
+					synthetic.set("finished", JSONValue.makeIntegral((double)now));
+					synthetic.set("seconds", JSONValue.makeInt(0));
+					JSONValue pub = JSONValue.makeObject();
+					pub.set(sha, JSONValue.makeIntegral((double)now));
+					synthetic.set("published", pub);
+					synthetic.set("input_hash", JSONValue.makeString(inputHash));
+					synthetic.set("inputs_mode", JSONValue.makeString(inputsMode));
+					synthetic.set("profile", JSONValue.makeString(profile));
+					synthetic.set("cache_mode", JSONValue.makeString(cacheMode));
+					synthetic.set("dedupe_source", JSONValue.makeString("github-status"));
+					return DedupeHit("github-status", synthetic);
+				}
+			}
+		}
+
+		return null;
+	}
+
+	/// Records a pass receipt in repo tree dir, shared index, and optionally `refs/notes/btrci`.
+	public JSONValue recordPass(string commit, string treeHash, JobSpec job, string resolvedPlatform, string nodeName, string hostName, int seconds, string inputHash, string inputsMode, CacheAttachments attachments, bool writeNote = false, string dedupeSource = "", string originalCommit = "") {
+		string treePath = self.treeReceiptPath(treeHash, job.name);
+		JSONValue? earlier = ReceiptStore.readJsonFile(treePath);
+		int keptSeconds = earlier != null ? ReceiptStore.jsonInt(earlier, "seconds", seconds) : seconds;
+		JSONValue published = (earlier != null && earlier.has("published") && earlier.get("published").isObject()) ? earlier.get("published") : JSONValue.makeObject();
+
+		JSONValue entry = JSONValue.makeObject();
+		entry.set("status", JSONValue.makeString("passed"));
+		entry.set("commit", JSONValue.makeString(originalCommit.isEmpty() ? commit : originalCommit));
+		entry.set("tree", JSONValue.makeString(treeHash));
+		entry.set("job", JSONValue.makeString(job.name));
+		entry.set("platform", JSONValue.makeString(resolvedPlatform));
+		entry.set("context", JSONValue.makeString(job.contextFor(resolvedPlatform)));
+		entry.set("host", JSONValue.makeString(hostName));
+		entry.set("node", JSONValue.makeString(nodeName));
+		entry.set("run", JSONValue.makeString(job.run));
+		entry.set("finished", JSONValue.makeIntegral((double)DateTime.nowUtc().toUnix()));
+		entry.set("seconds", JSONValue.makeInt(keptSeconds));
+		entry.set("published", published);
+		entry.set("input_hash", JSONValue.makeString(inputHash));
+		entry.set("inputs_mode", JSONValue.makeString(inputsMode));
+		entry.set("profile", JSONValue.makeString(job.capabilityProfile()));
+		entry.set("cache_mode", JSONValue.makeString(attachments.cacheMode));
+		JSONValue cacheNames = JSONValue.makeArray();
+		for c in attachments.caches {
+			cacheNames.push(JSONValue.makeString(c.spec.name));
+		}
+		entry.set("caches", cacheNames);
+		if (!dedupeSource.isEmpty()) {
+			entry.set("dedupe_source", JSONValue.makeString(dedupeSource));
+		}
+
+		ReceiptStore.writeJsonAtomic(treePath, entry);
+		ReceiptStore.writeJsonAtomic(self.sharedReceiptPath(inputHash), entry);
+		if (writeNote) {
+			self.gitRepo.upsertNote(commit, entry);
+		}
+		return entry;
+	}
+
+	/// Copies a cross-host/shared dedupe hit into this repo's tree receipts for `status` and `push`.
+	public JSONValue materializeDedupeHit(DedupeHit hit, string commit, string treeHash, JobSpec job, string resolvedPlatform, string inputHash, string inputsMode, CacheAttachments attachments) {
+		JSONValue src = hit.receipt;
+		string treePath = self.treeReceiptPath(treeHash, job.name);
+		JSONValue? earlier = ReceiptStore.readJsonFile(treePath);
+
+		JSONValue mergedPub = JSONValue.makeObject();
+		if (src.has("published") && src.get("published").isObject()) {
+			JSONValue sp = src.get("published");
+			for k in sp.keys() {
+				mergedPub.set(k, sp.get(k));
+			}
+		}
+		if (earlier != null && earlier.has("published") && earlier.get("published").isObject()) {
+			JSONValue ep = earlier.get("published");
+			for k in ep.keys() {
+				mergedPub.set(k, ep.get(k));
+			}
+		}
+
+		int sec = ReceiptStore.jsonInt(src, "seconds", 0);
+		if (earlier != null && earlier.has("seconds")) {
+			sec = ReceiptStore.jsonInt(earlier, "seconds", sec);
+		}
+
+		string hostName = ReceiptStore.jsonStr(src, "host", PlatformInfo.hostname());
+		JSONValue entry = JSONValue.makeObject();
+		entry.set("status", JSONValue.makeString("passed"));
+		entry.set("commit", JSONValue.makeString(ReceiptStore.jsonStr(src, "commit", commit)));
+		entry.set("tree", JSONValue.makeString(treeHash));
+		entry.set("job", JSONValue.makeString(job.name));
+		entry.set("platform", JSONValue.makeString(ReceiptStore.jsonStr(src, "platform", resolvedPlatform)));
+		entry.set("context", JSONValue.makeString(job.contextFor(resolvedPlatform)));
+		entry.set("host", JSONValue.makeString(hostName));
+		entry.set("node", JSONValue.makeString(ReceiptStore.jsonStr(src, "node", hostName)));
+		entry.set("run", JSONValue.makeString(job.run));
+		entry.set("finished", JSONValue.makeIntegral((double)ReceiptStore.jsonInt(src, "finished", (int)DateTime.nowUtc().toUnix())));
+		entry.set("seconds", JSONValue.makeInt(sec));
+		entry.set("published", mergedPub);
+		entry.set("input_hash", JSONValue.makeString(inputHash));
+		entry.set("inputs_mode", JSONValue.makeString(inputsMode));
+		entry.set("profile", JSONValue.makeString(job.capabilityProfile()));
+		entry.set("cache_mode", JSONValue.makeString(attachments.cacheMode));
+		JSONValue cacheNames = JSONValue.makeArray();
+		for c in attachments.caches {
+			cacheNames.push(JSONValue.makeString(c.spec.name));
+		}
+		entry.set("caches", cacheNames);
+		entry.set("dedupe_source", JSONValue.makeString(hit.source));
+
+		ReceiptStore.writeJsonAtomic(treePath, entry);
+		return entry;
+	}
+
+	/// Overwrites an existing tree receipt atomically (for example after marking `published`).
+	public void updateTreeReceipt(string treeHash, string jobName, JSONValue entry) { ReceiptStore.writeJsonAtomic(self.treeReceiptPath(treeHash, jobName), entry); }
+
+	/// Removes a receipt after failure and returns any prior entry for status retraction.
+	public JSONValue? forget(string treeHash, string jobName, string inputHash = "") {
+		string treePath = self.treeReceiptPath(treeHash, jobName);
+		JSONValue? earlier = ReceiptStore.readJsonFile(treePath);
+		FileSystem.removeIfExists(treePath);
+		string digest = !inputHash.isEmpty() ? inputHash : (earlier != null ? ReceiptStore.jsonStr(earlier, "input_hash") : "");
+		if (!digest.isEmpty()) {
+			FileSystem.removeIfExists(self.sharedReceiptPath(digest));
+		}
+		return earlier;
+	}
+}
+
+/// Outcome of acquiring or attaching to an `InFlightLease`.
+class LeaseResult {
+	public bool attached;
+	public int exitCode;
+	public string logPath;
+	public int ownerPid;
+
+	public LeaseResult(bool attached, int exitCode, string logPath, int ownerPid) {
+		self.attached = attached;
+		self.exitCode = exitCode;
+		self.logPath = logPath;
+		self.ownerPid = ownerPid;
+	}
+}
+
+/// Cross-process atomic advisory lock lease per `(inputHash, profile)` with live log tailing.
+class InFlightLease {
+	public string leasesDir;
+	public string inputHash;
+	public string profile;
+	public string jobName;
+	public string key;
+	public string lockPath;
+	public string metaPath;
+	public string logPath;
+	private AdvisoryFileLock? handle;
+
+	public InFlightLease(string inputHash, string profile, string jobName, string leasesDir = "") {
+		self.leasesDir = leasesDir.isEmpty() ? PlatformInfo.defaultLeasesDir() : PlatformInfo.expandUser(leasesDir);
+		self.inputHash = inputHash;
+		self.profile = profile;
+		self.jobName = jobName;
+		string fullHash = SHA256.digest(f"{inputHash}|{profile}");
+		self.key = fullHash.substring(0, 24);
+		self.lockPath = PathTools.join(self.leasesDir, f"{self.key}.lock");
+		self.metaPath = PathTools.join(self.leasesDir, f"{self.key}.meta.json");
+		self.logPath = PathTools.join(self.leasesDir, f"{self.key}.log");
+		self.handle = null;
+	}
+
+	private void initializeOwnerFiles() {
+		FileSystem.writeText(self.logPath, "");
+		JSONValue meta = JSONValue.makeObject();
+		meta.set("status", JSONValue.makeString("running"));
+		meta.set("pid", JSONValue.makeInt(Platform.pid()));
+		meta.set("host", JSONValue.makeString(PlatformInfo.hostname()));
+		meta.set("job", JSONValue.makeString(self.jobName));
+		meta.set("input_hash", JSONValue.makeString(self.inputHash));
+		meta.set("profile", JSONValue.makeString(self.profile));
+		meta.set("log_path", JSONValue.makeString(self.logPath));
+		meta.set("started", JSONValue.makeIntegral((double)DateTime.nowUtc().toUnix()));
+		ReceiptStore.writeJsonAtomic(self.metaPath, meta);
+	}
+
+	class int drainLog(string path, int offset) {
+		if (!FileSystem.isFile(path)) { return offset; }
+		string content = FileSystem.readText(path);
+		if (content.length > offset) {
+			string chunk = content.substring(offset, content.length);
+			Console.write(chunk);
+			Console.flush();
+			return content.length;
+		}
+		return offset;
+	}
+
+	/// Acquires ownership of the lease, or attaches to an in-flight holder and streams its log.
+	public LeaseResult acquireOrFollow(int pollIntervalMs = 50) {
+		if (!FileSystem.isDir(self.leasesDir)) {
+			FileSystem.mkdirp(self.leasesDir, 0o755);
+		}
+		AdvisoryLockOpen first = AdvisoryFileLock.acquire(self.lockPath, false);
+		if (first.ok()) {
+			self.handle = first.value();
+			self.initializeOwnerFiles();
+			return LeaseResult(false, 0, self.logPath, Platform.pid());
+		}
+
+		// Wait briefly for the owner's metadata to appear, then stream log live.
+		JSONValue? meta = null;
+		long long metaDeadline = MonotonicClock.deadlineAfter(2000LL);
+		while (MonotonicClock.before(metaDeadline)) {
+			meta = ReceiptStore.readJsonFile(self.metaPath);
+			if (meta != null) {
+				string st = ReceiptStore.jsonStr(meta, "status");
+				if (st == "running" || st == "done") { break; }
+			}
+			Timer.sleepMillis(20);
+		}
+
+		int ownerPid = meta != null ? ReceiptStore.jsonInt(meta, "pid", 0) : 0;
+		string activeLog = meta != null ? ReceiptStore.jsonStr(meta, "log_path", self.logPath) : self.logPath;
+		Console.log(f"btrci: {self.jobName}: attaching to in-flight run (pid {ownerPid}, log {activeLog})");
+		Console.flush();
+
+		int offset = 0;
+		int step = pollIntervalMs > 0 ? pollIntervalMs : 50;
+		while (true) {
+			offset = InFlightLease.drainLog(activeLog, offset);
+			AdvisoryLockOpen next = AdvisoryFileLock.acquire(self.lockPath, false);
+			if (next.ok()) {
+				offset = InFlightLease.drainLog(activeLog, offset);
+				JSONValue? finalMeta = ReceiptStore.readJsonFile(self.metaPath);
+				if (finalMeta != null && ReceiptStore.jsonStr(finalMeta, "status") == "done" && finalMeta.has("exit_code")) {
+					next.value().close();
+					return LeaseResult(true, ReceiptStore.jsonInt(finalMeta, "exit_code", 0), activeLog, ownerPid);
+				}
+				// Previous owner crashed before marking done: take ownership cleanly.
+				self.handle = next.value();
+				self.initializeOwnerFiles();
+				return LeaseResult(false, 0, self.logPath, Platform.pid());
+			}
+			Timer.sleepMillis(step);
+		}
+		throw f"btrci: unreachable lease loop state for '{self.jobName}'";
+	}
+
+	/// Marks completion in `meta.json` and releases the exclusive advisory lock.
+	public void finish(int exitCode) {
+		AdvisoryFileLock? lock = self.handle;
+		if (lock == null) { return; }
+		try {
+			JSONValue meta = JSONValue.makeObject();
+			meta.set("status", JSONValue.makeString("done"));
+			meta.set("exit_code", JSONValue.makeInt(exitCode));
+			meta.set("pid", JSONValue.makeInt(Platform.pid()));
+			meta.set("host", JSONValue.makeString(PlatformInfo.hostname()));
+			meta.set("job", JSONValue.makeString(self.jobName));
+			meta.set("input_hash", JSONValue.makeString(self.inputHash));
+			meta.set("profile", JSONValue.makeString(self.profile));
+			meta.set("log_path", JSONValue.makeString(self.logPath));
+			meta.set("finished", JSONValue.makeIntegral((double)DateTime.nowUtc().toUnix()));
+			ReceiptStore.writeJsonAtomic(self.metaPath, meta);
+		} finally {
+			lock.close();
+			self.handle = null;
+		}
+	}
+
+	public void __del__() {
+		AdvisoryFileLock? lock = self.handle;
+		if (lock != null) {
+			lock.close();
+			self.handle = null;
+		}
+	}
+}

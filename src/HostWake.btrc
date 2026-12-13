@@ -1,0 +1,263 @@
+//! Host wake orchestration: SSH probe, UDP Wake-on-LAN, power hooks, and initrd LUKS detection.
+
+import Library.Net.Sockets;
+import Library.System.Platform;
+import Library.System.Process;
+
+import ./DeviceGraph.btrc;
+import ./WakeOnLan.btrc;
+
+/// Outcome of waking a remote host node.
+class WakeResult {
+	public string node;
+	public string state;
+	public double elapsedSeconds;
+	public string message;
+	public bool wolSent;
+	public bool powerHookRan;
+	public int initrdPort;
+	public bool sessionUnlocked;
+
+	public WakeResult(string node, string state, double elapsedSeconds, string message) {
+		self.node = node;
+		self.state = state;
+		self.elapsedSeconds = elapsedSeconds;
+		self.message = message;
+		self.wolSent = false;
+		self.powerHookRan = false;
+		self.initrdPort = 0;
+		self.sessionUnlocked = false;
+	}
+
+	/// Whether the host is awake and answering SSH.
+	public bool ready() { return self.state == "already-awake" || self.state == "woken"; }
+
+	/// CLI exit code (`0` awake, `2` waiting at initrd LUKS unlock, `1` failed/timeout).
+	public int exitCode() {
+		if (self.ready()) { return 0; }
+		if (self.state == "initrd-luks-locked") { return 2; }
+		return 1;
+	}
+
+	/// JSON object representation for `btrci wake --json`.
+	public JSONValue toJson() {
+		JSONValue obj = JSONValue.makeObject();
+		obj.set("node", JSONValue.makeString(self.node));
+		obj.set("state", JSONValue.makeString(self.state));
+		obj.set("elapsed_s", JSONValue.makeFloat(self.elapsedSeconds));
+		obj.set("wol_sent", JSONValue.makeBool(self.wolSent));
+		obj.set("power_hook_ran", JSONValue.makeBool(self.powerHookRan));
+		obj.set("initrd_port", self.initrdPort > 0 ? JSONValue.makeInt(self.initrdPort) : JSONValue.makeNull());
+		obj.set("session_unlocked", JSONValue.makeBool(self.sessionUnlocked));
+		obj.set("message", JSONValue.makeString(self.message));
+		return obj;
+	}
+}
+
+/// Transport boundary for wake probing, WoL, power hooks, and session unlock (mockable in tests).
+interface IWakeTransport {
+	@blocking(spawn) bool probeSsh(DeviceNode node, Vector<DeviceNode> jumpHosts, int timeoutSec);
+	bool probeTcp(string host, int port, int timeoutMs);
+	bool sendWol(string mac, string broadcast, int port, string unicastHost);
+	@blocking(spawn) ExecResult runPowerHook(DeviceNode node);
+	@blocking(spawn) bool unlockSession(DeviceNode node, Vector<DeviceNode> jumpHosts);
+	@blocking(threadWait) void sleepMillis(int milliseconds);
+}
+
+/// Real system transport using `TCPStream`, `ssh`, `WakeOnLan`, and `Process.shell`.
+class SystemWakeTransport implements IWakeTransport {
+	public SystemWakeTransport() {}
+
+	public bool probeSsh(DeviceNode node, Vector<DeviceNode> jumpHosts, int timeoutSec) {
+		if (node.isLocalHost()) { return true; }
+		Vector<string> argv = HostWake.sshCommandPrefix(node, jumpHosts, timeoutSec);
+		string bin = argv.get(0);
+		Vector<string> args = [];
+		for (int i = 1; i < argv.length; i++) {
+			args.push(argv.get(i));
+		}
+		args.push("true");
+		ExecResult res = Process.run(bin, args, timeoutMilliseconds= (timeoutSec + 2) * 1000, stdout=COMMAND_OUTPUT_COLLECT, stderr=COMMAND_OUTPUT_COLLECT, stdinMode=CHILD_STDIN_NULL);
+		return res.ok();
+	}
+
+	public bool probeTcp(string host, int port, int timeoutMs) {
+		if (host.isEmpty() || port <= 0 || port > 65535) { return false; }
+		try {
+			IPv4Address? ip = IPv4Address.parse(host);
+			if (ip != null) {
+				var stream = TCPStream.connect(ip, port, timeoutMs);
+				stream.close();
+				return true;
+			}
+			var stream = TCPStream.connectHost(host, port, timeoutMs);
+			stream.close();
+			return true;
+		} catch (string _) {
+			return false;
+		}
+	}
+
+	public bool sendWol(string mac, string broadcast, int port, string unicastHost) {
+		Bytes packet = WakeOnLan.buildMagicPacket(mac);
+		return WakeOnLan.send(broadcast, port, packet, unicastHost);
+	}
+
+	public ExecResult runPowerHook(DeviceNode node) {
+		Vector<string> env = [f"BTRCI_WAKE_NODE={node.name}"];
+		SshEndpoint? ep = node.ssh();
+		if (ep != null) {
+			env.push(f"BTRCI_WAKE_HOST={ep.host}");
+			env.push(f"BTRCI_WAKE_USER={ep.user}");
+		}
+		return Process.shell(node.wake.powerHook, stdout=COMMAND_OUTPUT_COLLECT, stderr=COMMAND_OUTPUT_COLLECT, env=env);
+	}
+
+	public bool unlockSession(DeviceNode node, Vector<DeviceNode> jumpHosts) {
+		if (node.wake.unlockSessionCmd.isEmpty()) { return false; }
+		Vector<string> argv = HostWake.sshCommandPrefix(node, jumpHosts, 5);
+		string bin = argv.get(0);
+		Vector<string> args = [];
+		for (int i = 1; i < argv.length; i++) {
+			args.push(argv.get(i));
+		}
+		args.push(node.wake.unlockSessionCmd);
+		return Process.run(bin, args, stdout=COMMAND_OUTPUT_COLLECT, stderr=COMMAND_OUTPUT_COLLECT, stdinMode=CHILD_STDIN_NULL).ok();
+	}
+
+	public void sleepMillis(int milliseconds) {
+		if (milliseconds > 0) {
+			Timer.sleepMillis(milliseconds);
+		}
+	}
+}
+
+/// Orchestrates waking remote hosts and constructing non-interactive SSH command prefixes.
+class HostWake {
+	private IWakeTransport transport;
+
+	public HostWake(IWakeTransport transport) { self.transport = transport; }
+
+	/// Builds the non-interactive `ssh` argv prefix for `node` (with optional `-p` and `-J` jump chain).
+	class Vector<string> sshCommandPrefix(DeviceNode node, Vector<DeviceNode> jumpHosts = [], int timeoutSec = 5, string sshBin = "") {
+		SshEndpoint? ep = node.ssh();
+		if (ep == null) {
+			throw f"btrci: node '{node.name}' has no SSH transport";
+		}
+		string bin = sshBin;
+		if (bin.isEmpty()) {
+			bin = Environment.get("BTRCI_SSH_BIN", "ssh").trim();
+			if (bin.isEmpty()) { bin = "ssh"; }
+		}
+		int connectTimeout = timeoutSec > 0 ? timeoutSec : 1;
+		Vector<string> cmd = [
+			bin,
+			"-o", "BatchMode=yes",
+			"-o", f"ConnectTimeout={connectTimeout}",
+			"-o", "StrictHostKeyChecking=accept-new"
+		];
+		if (ep.port != 22) {
+			cmd.push("-p");
+			cmd.push(f"{ep.port}");
+		}
+		Vector<string> jumps = [];
+		for hop in jumpHosts {
+			SshEndpoint? hopEp = hop.ssh();
+			if (hopEp != null) { jumps.push(hopEp.target()); }
+		}
+		if (!jumps.isEmpty()) {
+			cmd.push("-J");
+			cmd.push(jumps.join(","));
+		}
+		cmd.push(ep.target());
+		return cmd;
+	}
+
+	/// Ensures `node` is awake, sending WoL/power hook and detecting stage-1 initrd LUKS unlock.
+	public WakeResult wakeNode(DeviceNode node, int timeoutSec = 90, int pollIntervalMs = 2000, bool unlockSession = false, Vector<DeviceNode> jumpHosts = []) {
+		var timer = Timer();
+		timer.start();
+
+		if (node.isLocalHost()) {
+			return WakeResult(node.name, "already-awake", 0.0, f"{node.name} is the local host");
+		}
+		SshEndpoint? ep = node.ssh();
+		if (ep == null) {
+			return WakeResult(node.name, "error", 0.0, f"{node.name} has no SSH endpoint to wake");
+		}
+
+		// 1. Fast SSH probe
+		if (self.transport.probeSsh(node, jumpHosts, 3)) {
+			bool unlocked = unlockSession ? self.transport.unlockSession(node, jumpHosts) : false;
+			var res = WakeResult(node.name, "already-awake", timer.elapsed(), f"{node.name} ({ep.host}) is already awake");
+			res.sessionUnlocked = unlocked;
+			return res;
+		}
+
+		// Check if already paused at stage-1 initrd LUKS unlock before sending wake packets
+		int initrdPort = node.wake.initrdSshPort;
+		if (initrdPort > 0 && !self.transport.probeTcp(ep.host, ep.port, 1000)) {
+			if (self.transport.probeTcp(ep.host, initrdPort, 1000)) {
+				var locked = WakeResult(node.name, "initrd-luks-locked", timer.elapsed(), f"{node.name} is waiting at initrd LUKS unlock on {ep.host}:{initrdPort}; run `ssh -p {initrdPort} root@{ep.host}` to unlock");
+				locked.initrdPort = initrdPort;
+				return locked;
+			}
+		}
+
+		if (!node.wake.canWake()) {
+			return WakeResult(node.name, "unwakeable", timer.elapsed(), f"{node.name} ({ep.host}) did not answer SSH and has no wake.wol_mac or wake.power_hook configured");
+		}
+
+		// 2. Send WoL magic packet and/or run power_hook
+		bool wolSent = false;
+		bool hookRan = false;
+		if (!node.wake.wolMac.isEmpty()) {
+			self.transport.sendWol(node.wake.wolMac, node.wake.broadcast, node.wake.wolPort, ep.host);
+			wolSent = true;
+		}
+		if (!node.wake.powerHook.isEmpty()) {
+			ExecResult hookRes = self.transport.runPowerHook(node);
+			hookRan = true;
+			if (!hookRes.ok()) {
+				string detail = !hookRes.stderr().trim().isEmpty() ? hookRes.stderr().trim() : hookRes.trimmed();
+				var failed = WakeResult(node.name, "error", timer.elapsed(), f"{node.name} power_hook failed (exit {hookRes.code}): {detail}");
+				failed.wolSent = wolSent;
+				failed.powerHookRan = true;
+				return failed;
+			}
+		}
+
+		// 3. Poll SSH port and detect initrd LUKS port
+		int totalMs = timeoutSec > 0 ? timeoutSec * 1000 : 1000;
+		int stepMs = pollIntervalMs > 0 ? pollIntervalMs : 100;
+		long long deadline = MonotonicClock.deadlineAfter((long long)totalMs);
+		int sshPort = ep.port > 0 ? ep.port : node.wake.sshPort;
+
+		while (true) {
+			if (self.transport.probeTcp(ep.host, sshPort, 1500) && self.transport.probeSsh(node, jumpHosts, 3)) {
+				bool unlocked = unlockSession ? self.transport.unlockSession(node, jumpHosts) : false;
+				double elapsed = timer.elapsed();
+				var woken = WakeResult(node.name, "woken", elapsed, f"{node.name} ({ep.host}) is up");
+				woken.wolSent = wolSent;
+				woken.powerHookRan = hookRan;
+				woken.sessionUnlocked = unlocked;
+				return woken;
+			}
+			if (initrdPort > 0 && self.transport.probeTcp(ep.host, initrdPort, 1000)) {
+				var locked = WakeResult(node.name, "initrd-luks-locked", timer.elapsed(), f"{node.name} booted to initrd LUKS unlock on {ep.host}:{initrdPort}; run `ssh -p {initrdPort} root@{ep.host}` to unlock");
+				locked.wolSent = wolSent;
+				locked.powerHookRan = hookRan;
+				locked.initrdPort = initrdPort;
+				return locked;
+			}
+			if (!MonotonicClock.before(deadline)) {
+				var timedOut = WakeResult(node.name, "timeout", timer.elapsed(), f"{node.name} ({ep.host}:{sshPort}) did not answer SSH within {timeoutSec} s");
+				timedOut.wolSent = wolSent;
+				timedOut.powerHookRan = hookRan;
+				return timedOut;
+			}
+			self.transport.sleepMillis(stepMs);
+		}
+		throw f"btrci: unreachable wake loop state for '{node.name}'";
+	}
+}

@@ -1,0 +1,86 @@
+//! Unit tests for `GitHubStatuses` org creator trust, null rejection, tie-breaking, and fake-`gh` publish/retract/push.
+
+import Library.System.FileSystem;
+import Library.System.Platform;
+import Library.Testing;
+
+import btrci.CacheResolver;
+import btrci.GitHubStatuses;
+import btrci.GitRepo;
+import btrci.Manifest;
+import btrci.ReceiptStore;
+
+void testOrgReposTrustSchiffy91AndRejectUntrustedAndNull() {
+	string payload = "[" + "{\"id\":1,\"context\":\"local/linux-x86_64/checks\",\"state\":\"success\",\"created_at\":\"2026-12-13T00:00:00Z\",\"creator\":{\"login\":\"schiffy91\"}}," + "{\"id\":2,\"context\":\"local/linux-x86_64/spoofed\",\"state\":\"success\",\"created_at\":\"2026-12-13T00:00:00Z\",\"creator\":{\"login\":\"untrusted-fork\"}}," + "{\"id\":3,\"context\":\"local/linux-x86_64/null-creator\",\"state\":\"success\",\"created_at\":\"2026-12-13T00:00:00Z\",\"creator\":null}," + "{\"id\":4,\"context\":\"local/linux-x86_64/empty-creator\",\"state\":\"success\",\"created_at\":\"2026-12-13T00:00:00Z\",\"creator\":{}}," + "{\"id\":5,\"context\":\"ci/other\",\"state\":\"success\",\"created_at\":\"2026-12-13T00:00:00Z\",\"creator\":{\"login\":\"schiffy91\"}}," + "{\"id\":12,\"context\":\"local/linux-x86_64/retracted\",\"state\":\"failure\",\"created_at\":\"2026-12-13T00:00:00Z\",\"creator\":{\"login\":\"schiffy91\"}}," + "{\"id\":11,\"context\":\"local/linux-x86_64/retracted\",\"state\":\"success\",\"created_at\":\"2026-12-13T00:00:00Z\",\"creator\":{\"login\":\"schiffy91\"}}" + "]";
+
+	for org in ["btr-apps", "schiffy-os", "schiffy-gaming", "schiffy-web"] {
+		Vector<string> passed = GitHubStatuses.parsePassedStatuses(payload, f"{org}/sample");
+		Expect.intEq((long long)passed.length, 1LL, f"{org}: exactly 1 trusted pass");
+		Expect.strEq(passed.get(0), "local/linux-x86_64/checks", f"{org}: checks accepted");
+	}
+}
+
+void testPersonalRepoRejectsOtherCreators() {
+	string payload = "[" + "{\"id\":1,\"context\":\"local/linux-x86_64/from-owner\",\"state\":\"success\",\"created_at\":\"2026-12-13T00:00:00Z\",\"creator\":{\"login\":\"alice\"}}," + "{\"id\":2,\"context\":\"local/linux-x86_64/from-schiffy\",\"state\":\"success\",\"created_at\":\"2026-12-13T00:00:00Z\",\"creator\":{\"login\":\"schiffy91\"}}" + "]";
+	Vector<string> passed = GitHubStatuses.parsePassedStatuses(payload, "alice/project");
+	Expect.intEq((long long)passed.length, 1LL, "only owner accepted on personal repo");
+	Expect.strEq(passed.get(0), "local/linux-x86_64/from-owner", "owner status kept");
+}
+
+void testHoldingRefPushAndRetractWithFakeGh() {
+	var dir = TestDir("btrci-gh-");
+	string binDir = dir.mkdir("bin");
+	string originDir = dir.mkdir("origin.git");
+	string workDir = dir.mkdir("work");
+	string sharedDir = dir.mkdir("receipts");
+	string postedLog = dir.join("posted.log");
+
+	string ghPath = dir.writeFile("bin/gh", "#!/bin/sh\n" + "commit=$(echo \"$4\" | sed 's|.*/||')\n" + f"git --git-dir \"{originDir}\" rev-parse -q --verify \"refs/btrci/$commit\" >/dev/null 2>&1 && held=held || held=absent\n" + f"git --git-dir \"{originDir}\" rev-parse -q --verify refs/heads/main >/dev/null 2>&1 && branch=$(git --git-dir \"{originDir}\" rev-parse refs/heads/main) || branch=none\n" + f"echo \"$* | $held | $branch\" >> \"{postedLog}\"\n", 0o755);
+	FileSystem.chmod(ghPath, 0o755);
+
+	string oldPath = Environment.get("PATH", "");
+	Environment.set("PATH", f"{binDir}:{oldPath}", true);
+	try {
+		var bare = GitRepo(originDir);
+		bare.run(["init", "-q", "--bare"]);
+
+		var repo = GitRepo(workDir);
+		repo.run(["init", "-q", "-b", "main"]);
+		repo.run(["config", "user.name", "tester"]);
+		repo.run(["config", "user.email", "tester@example.invalid"]);
+		repo.run(["config", "commit.gpgsign", "false"]);
+		repo.run(["config", f"url.{originDir}.insteadOf", "git@github.com:btr-apps/demo.git"]);
+		repo.run(["remote", "add", "origin", "git@github.com:btr-apps/demo.git"]);
+
+		dir.writeFile("work/README.md", "hello\n");
+		repo.run(["add", "."]);
+		repo.run(["commit", "-qm", "init"]);
+
+		string sha = repo.head();
+		string tree = repo.tree(sha);
+		var job = JobSpec("unit", "true");
+		job.platform = "macos-arm64";
+		var store = ReceiptStore(repo, sharedDir);
+		var att = CacheAttachments("default");
+		JSONValue rec = store.recordPass(sha, tree, job, "macos-arm64", "mbp21", "mbp21", 5, "hash1", "full-tree", att);
+
+		int rc = GitHubStatuses.pushCommit(repo, store, "", ["-q", "origin", "main"]);
+		Expect.intEq((long long)rc, 0LL, "pushCommit exits 0");
+		Expect.strEq(bare.output(["rev-parse", "refs/heads/main"]), sha, "branch pushed to origin");
+		Expect.strEq(bare.output(["for-each-ref", "refs/btrci"], false), "", "holding ref cleaned up");
+
+		string posted = FileSystem.readText(postedLog);
+		Expect.contains(posted, f"repos/btr-apps/demo/statuses/{sha} -f state=success -f context=local/macos-arm64/unit", "status posted");
+		Expect.contains(posted, "| held | none", "holding ref existed before branch moved");
+
+		// Retract the published pass
+		JSONValue? updated = store.forget(tree, "unit", "hash1");
+		if (updated == null) { Expect.fail("updated receipt expected"); return; }
+		GitHubStatuses.retractPublished("btr-apps/demo", updated, "mbp21");
+		Expect.contains(FileSystem.readText(postedLog), f"repos/btr-apps/demo/statuses/{sha} -f state=failure -f context=local/macos-arm64/unit", "failure retraction posted");
+	} finally {
+		Environment.set("PATH", oldPath, true);
+	}
+}
+
+int main() { return TestSuite("GitHubStatuses").add("org repos trust schiffy91 and reject untrusted and null", testOrgReposTrustSchiffy91AndRejectUntrustedAndNull).add("personal repo rejects other creators", testPersonalRepoRejectsOtherCreators).add("holding-ref push and retract with fake gh", testHoldingRefPushAndRetractWithFakeGh).run(); }
