@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from ci_local.devices import DeviceNode, WakeConfig
-from ci_local.wake import WakeError, build_magic_packet, send_wol, wake_node
+from btrci.devices import DeviceNode, WakeConfig
+from btrci.wake import WakeError, build_magic_packet, send_wol, wake_node
 
 
 def test_build_magic_packet_bytes_and_validation() -> None:
@@ -149,9 +149,9 @@ wake = {{ wol_mac = "aa:bb:cc:dd:ee:ff", broadcast = "127.0.0.1", wol_port = 999
             encoding="utf-8",
         )
 
-        # Point CI_LOCAL_SSH_BIN at `false` so SSH probe fails immediately without touching system ssh.
+        # Point BTRCI_SSH_BIN at `false` so SSH probe fails immediately without touching system ssh.
         env = dict(isolated_env)
-        env["CI_LOCAL_SSH_BIN"] = "false"
+        env["BTRCI_SSH_BIN"] = "false"
         res = run_cli(
             tmp_path,
             [

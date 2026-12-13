@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-NOTES_REF = "refs/notes/ci-local"
+NOTES_REF = "refs/notes/btrci"
 
 _GITHUB_URL_RE = re.compile(r"(?:github\.com[:/])([^/\s]+/[^/\s]+?)(?:\.git)?/?$")
 
@@ -95,7 +95,7 @@ class GitRepo:
             text=True,
         )
         if check and result.returncode != 0:
-            raise GitError(f"ci-local: git {' '.join(arguments)}: {result.stderr.strip()}")
+            raise GitError(f"btrci: git {' '.join(arguments)}: {result.stderr.strip()}")
         return result
 
     def output(self, *arguments: str, check: bool = True) -> str:
@@ -155,15 +155,15 @@ class GitRepo:
         if preferred:
             url = self.remote_url(preferred)
             if url is None:
-                raise GitError(f"ci-local: remote '{preferred}' is not configured")
+                raise GitError(f"btrci: remote '{preferred}' is not configured")
             slug = parse_github_repo(url)
             if not slug:
-                raise GitError(f"ci-local: {preferred} is not a GitHub repository")
+                raise GitError(f"btrci: {preferred} is not a GitHub repository")
             return preferred, slug
 
         configured = self.remotes()
         if not configured:
-            raise GitError("ci-local: no git remotes are configured")
+            raise GitError("btrci: no git remotes are configured")
 
         github_matches: dict[str, str] = {}
         for name in configured:
@@ -189,9 +189,9 @@ class GitRepo:
             return "origin", github_matches["origin"]
 
         if "origin" in configured:
-            raise GitError("ci-local: origin is not a GitHub repository")
+            raise GitError("btrci: origin is not a GitHub repository")
         raise GitError(
-            "ci-local: no GitHub remote found "
+            "btrci: no GitHub remote found "
             f"(checked: {', '.join(configured)}); pass --remote <name>"
         )
 
@@ -248,7 +248,7 @@ class GitRepo:
         return dest
 
     def read_notes(self, commit: str, notes_ref: str = NOTES_REF) -> list[dict[str, Any]]:
-        """Read receipt records stored in `refs/notes/ci-local` for `commit`."""
+        """Read receipt records stored in `refs/notes/btrci` for `commit`."""
         proc = self.run("notes", f"--ref={notes_ref}", "show", commit, check=False)
         if proc.returncode != 0 or not proc.stdout.strip():
             return []
@@ -282,7 +282,7 @@ class GitRepo:
         receipt: dict[str, Any],
         notes_ref: str = NOTES_REF,
     ) -> None:
-        """Merge a receipt into `refs/notes/ci-local` for `commit`."""
+        """Merge a receipt into `refs/notes/btrci` for `commit`."""
         existing = self.read_notes(commit, notes_ref=notes_ref)
         key = (receipt.get("context"), receipt.get("input_hash"))
         merged: list[dict[str, Any]] = [
@@ -309,7 +309,7 @@ class GitRepo:
         push: bool = False,
         notes_ref: str = NOTES_REF,
     ) -> bool:
-        """Fetch (and optionally push) `refs/notes/ci-local` with `remote`."""
+        """Fetch (and optionally push) `refs/notes/btrci` with `remote`."""
         fetched = self.run("fetch", "--quiet", remote, f"{notes_ref}:{notes_ref}", check=False)
         if not push:
             return fetched.returncode == 0

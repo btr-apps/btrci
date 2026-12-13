@@ -135,15 +135,15 @@ def load_legacy_json(path: Path) -> Manifest:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise ManifestError(f"ci-local: could not read {path}: {exc}") from exc
+        raise ManifestError(f"btrci: could not read {path}: {exc}") from exc
     raw_jobs = data.get("jobs")
     if not isinstance(raw_jobs, dict):
-        raise ManifestError(f"ci-local: {path} must contain a 'jobs' object")
+        raise ManifestError(f"btrci: {path} must contain a 'jobs' object")
     caches = _parse_caches(data.get("caches", {}), path) if "caches" in data else {}
     jobs: dict[str, JobSpec] = {}
     for name, entry in raw_jobs.items():
         if not isinstance(entry, dict) or "run" not in entry or "platform" not in entry:
-            raise ManifestError(f"ci-local: {path}: job '{name}' must define 'platform' and 'run'")
+            raise ManifestError(f"btrci: {path}: job '{name}' must define 'platform' and 'run'")
         plat = str(entry["platform"])
         requires = (
             {str(k): str(v) for k, v in entry["requires"].items()}
@@ -182,12 +182,12 @@ def load_fleet_toml(path: Path) -> Manifest:
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise ManifestError(f"ci-local: could not read {path}: {exc}") from exc
+        raise ManifestError(f"btrci: could not read {path}: {exc}") from exc
     if data.get("schema") != 2:
-        raise ManifestError(f"ci-local: {path}: expected schema = 2")
+        raise ManifestError(f"btrci: {path}: expected schema = 2")
     raw_jobs = data.get("jobs")
     if not isinstance(raw_jobs, dict) or not raw_jobs:
-        raise ManifestError(f"ci-local: {path}: expected non-empty [jobs] table")
+        raise ManifestError(f"btrci: {path}: expected non-empty [jobs] table")
     caches = _parse_caches(data.get("caches", {}), path) if "caches" in data else {}
     repo = str(data.get("repo", ""))
     trusted_owner = str(data.get("trusted_owner", ""))
@@ -197,7 +197,7 @@ def load_fleet_toml(path: Path) -> Manifest:
     jobs: dict[str, JobSpec] = {}
     for name, entry in raw_jobs.items():
         if not isinstance(entry, dict) or "run" not in entry:
-            raise ManifestError(f"ci-local: {path}: job '{name}' must define 'run'")
+            raise ManifestError(f"btrci: {path}: job '{name}' must define 'run'")
         requires = {str(k): str(v) for k, v in entry.get("requires", {}).items()}
         raw_caches = entry.get("caches")
         jobs[str(name)] = JobSpec(
@@ -253,7 +253,7 @@ def discover_manifest(
     if explicit is not None:
         candidate = explicit if explicit.is_absolute() else (repo_root / explicit)
         if not candidate.is_file():
-            raise ManifestError(f"ci-local: manifest {candidate} does not exist")
+            raise ManifestError(f"btrci: manifest {candidate} does not exist")
         return load_manifest_file(candidate)
 
     fleet_path: Path | None = None
@@ -287,6 +287,6 @@ def discover_manifest(
 
     searched = " or ".join(str(repo_root / rel) for rel in LEGACY_TABLE_PATHS)
     raise ManifestError(
-        f"ci-local: {searched} (or .github/ci/fleet.toml) does not exist; "
+        f"btrci: {searched} (or .github/ci/fleet.toml) does not exist; "
         "it names the jobs a local pass may stand in for"
     )

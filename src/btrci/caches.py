@@ -7,9 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ci_local.devices import DeviceNode
-from ci_local.git_ops import GitRepo
-from ci_local.manifest import CacheSpec, JobSpec, Manifest
+from btrci.devices import DeviceNode
+from btrci.git_ops import GitRepo
+from btrci.manifest import CacheSpec, JobSpec, Manifest
 
 
 class CacheError(ValueError):
@@ -55,7 +55,7 @@ class CacheAttachments:
     env: dict[str, str]
     unset_env: tuple[str, ...]
     podman_mounts: tuple[str, ...]
-    svm_shares: tuple[str, ...]
+    btrvm_shares: tuple[str, ...]
 
     def summary(self) -> list[dict[str, Any]]:
         return [c.to_dict() for c in self.caches]
@@ -78,7 +78,7 @@ def parse_cache_selection(
         non_none = [t for t in tokens if t.lower() != "none"]
         if non_none:
             raise CacheError(
-                f"ci-local: --no-cache cannot be combined with --cache {','.join(non_none)}"
+                f"btrci: --no-cache cannot be combined with --cache {','.join(non_none)}"
             )
         return CacheSelection(mode="none")
 
@@ -88,13 +88,13 @@ def parse_cache_selection(
     lowered = [t.lower() for t in tokens]
     if "none" in lowered:
         if len(set(lowered)) > 1:
-            raise CacheError("ci-local: --cache none cannot be combined with other cache names")
+            raise CacheError("btrci: --cache none cannot be combined with other cache names")
         return CacheSelection(mode="none")
 
     if "default" in lowered:
         if len(set(lowered)) > 1:
             raise CacheError(
-                "ci-local: --cache default cannot be combined with specific cache names"
+                "btrci: --cache default cannot be combined with specific cache names"
             )
         return CacheSelection(mode="default")
 
@@ -146,7 +146,7 @@ def resolve_job_caches(
         if unknown:
             known = ", ".join(sorted(declared)) or "(none)"
             raise CacheError(
-                f"ci-local: unknown cache(s): {', '.join(unknown)}; manifest declares: {known}"
+                f"btrci: unknown cache(s): {', '.join(unknown)}; manifest declares: {known}"
             )
 
     if selection.mode == "none":
@@ -154,10 +154,10 @@ def resolve_job_caches(
         return CacheAttachments(
             cache_mode="none",
             caches=(),
-            env={"CI_LOCAL_CACHE_MODE": "none"},
+            env={"BTRCI_CACHE_MODE": "none"},
             unset_env=unset_vars,
             podman_mounts=(),
-            svm_shares=(),
+            btrvm_shares=(),
         )
 
     if selection.mode == "selected":
@@ -167,17 +167,17 @@ def resolve_job_caches(
             chosen_names = [name for name in job.caches if name in declared]
         else:
             chosen_names = sorted(declared.keys())
-        # Respect SVM node shared_caches allowlist in default mode.
-        if target_node.kind == "svm" and target_node.shared_caches:
+        # Respect BTRVM node shared_caches allowlist in default mode.
+        if target_node.kind == "btrvm" and target_node.shared_caches:
             allowed = set(target_node.shared_caches)
             chosen_names = [
                 name for name in chosen_names if name in allowed or bool(declared[name].url)
             ]
 
     resolved: list[ResolvedCache] = []
-    env: dict[str, str] = {"CI_LOCAL_CACHE_MODE": selection.label}
+    env: dict[str, str] = {"BTRCI_CACHE_MODE": selection.label}
     podman_mounts: list[str] = []
-    svm_shares: list[str] = []
+    btrvm_shares: list[str] = []
 
     for name in chosen_names:
         spec = declared[name]
@@ -197,17 +197,17 @@ def resolve_job_caches(
                     env[spec.env] = spec.url
                 elif mount_target:
                     env[spec.env] = mount_target
-        elif target_node.kind == "svm":
+        elif target_node.kind == "btrvm":
             if host_path and spec.scope != "host":
-                mode = _svm_share_mode(spec.scope)
-                svm_shares.append(f"{name}:{host_path}:{mode}")
+                mode = _btrvm_share_mode(spec.scope)
+                btrvm_shares.append(f"{name}:{host_path}:{mode}")
             if spec.env:
                 if spec.url:
                     env[spec.env] = spec.url
                 elif spec.mount:
                     env[spec.env] = spec.mount
                 elif host_path:
-                    env[spec.env] = f"/mnt/ci-local-caches/{name}"
+                    env[spec.env] = f"/mnt/btrci-caches/{name}"
         else:
             # Bare-metal local or remote host execution
             if spec.env:
@@ -236,7 +236,7 @@ def resolve_job_caches(
         env=env,
         unset_env=unset_vars,
         podman_mounts=tuple(podman_mounts),
-        svm_shares=tuple(svm_shares),
+        btrvm_shares=tuple(btrvm_shares),
     )
 
 
@@ -248,7 +248,7 @@ def _podman_mount_opt(scope: str) -> str:
     return "rw"
 
 
-def _svm_share_mode(scope: str) -> str:
+def _btrvm_share_mode(scope: str) -> str:
     if scope == "shared-ro":
         return "ro"
     if scope == "ephemeral-overlay":
@@ -267,7 +267,7 @@ def apply_cache_env(base_env: dict[str, str], attachments: CacheAttachments) -> 
 
 
 def default_cache_root() -> Path:
-    override = os.environ.get("CI_LOCAL_CACHE_DIR", "").strip()
+    override = os.environ.get("BTRCI_CACHE_DIR", "").strip()
     if override:
         return Path(override).expanduser()
-    return Path.home() / ".cache" / "ci-local"
+    return Path.home() / ".cache" / "btrci"

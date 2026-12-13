@@ -11,14 +11,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from ci_local.git_ops import current_os_arch, current_platform
-from ci_local.manifest import JobSpec
+from btrci.git_ops import current_os_arch, current_platform
+from btrci.manifest import JobSpec
 
-VALID_NODE_KINDS = frozenset({"host", "podman", "svm"})
+VALID_NODE_KINDS = frozenset({"host", "podman", "btrvm"})
 COST_TIER_ORDER = {"owned": 0, "hetzner": 1, "cloud-burst": 2}
 DEFAULT_DEVICES_PATHS = (
-    Path.home() / ".config/ci-local/devices.toml",
-    Path("/etc/ci-local/devices.toml"),
+    Path.home() / ".config/btrci/devices.toml",
+    Path("/etc/btrci/devices.toml"),
 )
 
 
@@ -72,7 +72,7 @@ def parse_ssh_transport(transport: str) -> SshEndpoint | None:
 @dataclass(frozen=True)
 class DeviceNode:
     name: str
-    kind: str  # host | podman | svm
+    kind: str  # host | podman | btrvm
     transport: str = "local"
     parent: str = ""
     tier: str = "owned"
@@ -83,7 +83,7 @@ class DeviceNode:
     capabilities: dict[str, tuple[str, ...]] = field(default_factory=dict)
     wake: WakeConfig = field(default_factory=WakeConfig)
     # Host overrides
-    work_root: str = "~/.cache/ci-local/work"
+    work_root: str = "~/.cache/btrci/work"
     caches: dict[str, str] = field(default_factory=dict)
     direct: bool = True
     # Podman fields
@@ -92,7 +92,7 @@ class DeviceNode:
     bind_mounts: tuple[str, ...] = ()
     extra_args: tuple[str, ...] = ()
     container_shell: str = "sh"
-    # SVM fields
+    # BTRVM fields
     vm_dir: str = ""
     vm_image: str = ""
     checkpoint: str = ""
@@ -131,7 +131,7 @@ class DeviceNode:
             return False
         if self.ram_gib > 0 and self.ram_gib < need_ram:
             return False
-        if job.vm_image and self.kind == "svm" and self.vm_image and self.vm_image != job.vm_image:
+        if job.vm_image and self.kind == "btrvm" and self.vm_image and self.vm_image != job.vm_image:
             return False
         for key, wanted in job.requires.items():
             actual = self.capabilities.get(key)
@@ -208,7 +208,7 @@ def default_local_graph() -> DeviceGraph:
 
 
 class DeviceGraph:
-    """Containment and reachability graph over physical hosts, Podman, and SVM nodes."""
+    """Containment and reachability graph over physical hosts, Podman, and BTRVM nodes."""
 
     def __init__(
         self,
@@ -262,15 +262,15 @@ class DeviceGraph:
         for name, node in self.nodes.items():
             if node.kind not in VALID_NODE_KINDS:
                 raise DeviceGraphError(f"node '{name}' has invalid kind '{node.kind}'")
-            if node.kind in ("podman", "svm") and not node.parent:
+            if node.kind in ("podman", "btrvm") and not node.parent:
                 raise DeviceGraphError(f"{node.kind} node '{name}' must specify 'parent'")
             if node.parent and node.parent not in self.nodes:
                 raise DeviceGraphError(f"node '{name}' references unknown parent '{node.parent}'")
             if node.kind == "host":
                 parse_ssh_transport(node.transport)
-            if node.kind == "svm" and node.guest_shell not in ("pwsh", "cmd", "sh"):
+            if node.kind == "btrvm" and node.guest_shell not in ("pwsh", "cmd", "sh"):
                 raise DeviceGraphError(
-                    f"svm node '{name}' has invalid guest_shell '{node.guest_shell}'"
+                    f"btrvm node '{name}' has invalid guest_shell '{node.guest_shell}'"
                 )
         for edge in self.edges:
             if edge.source not in self.nodes:
@@ -288,7 +288,7 @@ class DeviceGraph:
 
         for name, node in self.nodes.items():
             if node.parent:
-                via = node.kind if node.kind in ("podman", "svm") else "ssh"
+                via = node.kind if node.kind in ("podman", "btrvm") else "ssh"
                 adj[node.parent].append(GraphEdge(node.parent, name, via=via))
                 incoming_explicit.add(name)
 
@@ -399,7 +399,7 @@ class DeviceGraph:
             # Prefer specialized kind when job requests vm-ephemeral/vm-vfio/sandbox
             isolation = job.requires.get("isolation", "")
             kind_pref = 0
-            if isolation in ("vm-ephemeral", "vm-vfio") and node.kind == "svm":
+            if isolation in ("vm-ephemeral", "vm-vfio") and node.kind == "btrvm":
                 kind_pref = -1
             elif isolation == "sandbox" and node.kind == "podman":
                 kind_pref = -1
@@ -425,19 +425,19 @@ def load_devices_toml(path: Path) -> DeviceGraph:
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise DeviceGraphError(f"ci-local: could not read devices file {path}: {exc}") from exc
+        raise DeviceGraphError(f"btrci: could not read devices file {path}: {exc}") from exc
 
     raw_nodes = data.get("nodes")
     if not isinstance(raw_nodes, dict) or not raw_nodes:
-        raise DeviceGraphError(f"ci-local: {path}: expected non-empty [nodes] table")
+        raise DeviceGraphError(f"btrci: {path}: expected non-empty [nodes] table")
 
     nodes: dict[str, DeviceNode] = {}
     for name, entry in raw_nodes.items():
         if not isinstance(entry, dict):
-            raise DeviceGraphError(f"ci-local: {path}: node '{name}' must be a table")
+            raise DeviceGraphError(f"btrci: {path}: node '{name}' must be a table")
         raw_wake = entry.get("wake", {})
         if not isinstance(raw_wake, dict):
-            raise DeviceGraphError(f"ci-local: {path}: node '{name}'.wake must be a table")
+            raise DeviceGraphError(f"btrci: {path}: node '{name}'.wake must be a table")
         wake = WakeConfig(
             wol_mac=str(raw_wake.get("wol_mac", raw_wake.get("wolMac", ""))),
             broadcast=str(raw_wake.get("broadcast", "255.255.255.255")),
@@ -459,7 +459,7 @@ def load_devices_toml(path: Path) -> DeviceGraph:
         )
         raw_caps = entry.get("capabilities", {})
         if not isinstance(raw_caps, dict):
-            raise DeviceGraphError(f"ci-local: {path}: node '{name}'.capabilities must be a table")
+            raise DeviceGraphError(f"btrci: {path}: node '{name}'.capabilities must be a table")
         nodes[str(name)] = DeviceNode(
             name=str(name),
             kind=str(entry.get("kind", "host")),
@@ -472,7 +472,7 @@ def load_devices_toml(path: Path) -> DeviceGraph:
             locks=tuple(str(x) for x in entry.get("locks", ())),
             capabilities=_normalize_capabilities(raw_caps),
             wake=wake,
-            work_root=str(entry.get("work_root", "~/.cache/ci-local/work")),
+            work_root=str(entry.get("work_root", "~/.cache/btrci/work")),
             caches={str(k): str(v) for k, v in entry.get("caches", {}).items()},
             direct=bool(entry.get("direct", True)),
             image=str(entry.get("image", "")),
@@ -491,7 +491,7 @@ def load_devices_toml(path: Path) -> DeviceGraph:
     edges: list[GraphEdge] = []
     for raw_edge in data.get("edges", ()):
         if not isinstance(raw_edge, dict):
-            raise DeviceGraphError(f"ci-local: {path}: each [[edges]] item must be a table")
+            raise DeviceGraphError(f"btrci: {path}: each [[edges]] item must be a table")
         edges.append(
             GraphEdge(
                 source=str(raw_edge["from"]),
@@ -510,21 +510,21 @@ def load_devices_toml(path: Path) -> DeviceGraph:
 
 
 def discover_devices(explicit: Path | None = None) -> DeviceGraph:
-    """Load device topology from `--devices`, `$CI_LOCAL_DEVICES`, or standard paths."""
+    """Load device topology from `--devices`, `$BTRCI_DEVICES`, or standard paths."""
     if explicit is not None:
         if str(explicit).lower() == "none":
             return default_local_graph()
         if not explicit.is_file():
-            raise DeviceGraphError(f"ci-local: devices file {explicit} does not exist")
+            raise DeviceGraphError(f"btrci: devices file {explicit} does not exist")
         return load_devices_toml(explicit)
 
-    env_path = os.environ.get("CI_LOCAL_DEVICES", "").strip()
+    env_path = os.environ.get("BTRCI_DEVICES", "").strip()
     if env_path:
         if env_path.lower() == "none":
             return default_local_graph()
         candidate = Path(env_path).expanduser()
         if not candidate.is_file():
-            raise DeviceGraphError(f"ci-local: CI_LOCAL_DEVICES={candidate} does not exist")
+            raise DeviceGraphError(f"btrci: BTRCI_DEVICES={candidate} does not exist")
         return load_devices_toml(candidate)
 
     for candidate in DEFAULT_DEVICES_PATHS:

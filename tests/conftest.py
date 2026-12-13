@@ -1,4 +1,4 @@
-"""Shared pytest fixtures for ci-local tests."""
+"""Shared pytest fixtures for btrci tests."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CLI_ENTRYPOINT = REPO_ROOT / "ci-local.py"
+CLI_ENTRYPOINT = REPO_ROOT / "src" / "btrci" / "__main__.py"
 
 
 def make_executable(path: Path, content: str) -> Path:
@@ -49,17 +49,17 @@ def git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> str:
 
 @pytest.fixture
 def isolated_env(tmp_path: Path) -> dict[str, str]:
-    """Environment isolated from host ~/.cache, ~/.config, and /etc/ci-local."""
+    """Environment isolated from host ~/.cache, ~/.config, and /etc/btrci."""
     home = tmp_path / "home"
-    cache_dir = tmp_path / "ci-local-cache"
+    cache_dir = tmp_path / "btrci-cache"
     home.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     env["HOME"] = str(home)
-    env["CI_LOCAL_CACHE_DIR"] = str(cache_dir)
-    env["CI_LOCAL_DEVICES"] = "none"
-    env.pop("CI_LOCAL_RECEIPTS_DIR", None)
-    env.pop("CI_LOCAL_LEASES_DIR", None)
+    env["BTRCI_CACHE_DIR"] = str(cache_dir)
+    env["BTRCI_DEVICES"] = "none"
+    env.pop("BTRCI_RECEIPTS_DIR", None)
+    env.pop("BTRCI_LEASES_DIR", None)
     env["GIT_CONFIG_GLOBAL"] = str(home / ".gitconfig")
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     return env
@@ -86,7 +86,7 @@ def run_cli(isolated_env: dict[str, str]):
         )
         if check and proc.returncode != 0:
             raise AssertionError(
-                f"ci-local {' '.join(args)} failed (exit {proc.returncode})\n"
+                f"btrci {' '.join(args)} failed (exit {proc.returncode})\n"
                 f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
             )
         return proc
@@ -109,7 +109,7 @@ def git_repo_env(tmp_path: Path, isolated_env: dict[str, str]) -> dict[str, Any]
         f"""#!/bin/sh
 if [ "$1" = "api" ] && [ "$2" = "--method" ] && [ "$3" = "POST" ]; then
   commit=$(echo "$4" | sed 's|.*/||')
-  git --git-dir "{origin}" rev-parse -q --verify "refs/ci-local/$commit" >/dev/null 2>&1 && held=held || held=absent
+  git --git-dir "{origin}" rev-parse -q --verify "refs/btrci/$commit" >/dev/null 2>&1 && held=held || held=absent
   git --git-dir "{origin}" rev-parse -q --verify refs/heads/main >/dev/null 2>&1 && branch=$(git --git-dir "{origin}" rev-parse refs/heads/main) || branch=none
   echo "$* | $held | $branch" >> "{posted}"
   exit 0

@@ -15,10 +15,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ci_local.caches import CacheAttachments, default_cache_root
-from ci_local.devices import DeviceNode
-from ci_local.git_ops import NOTES_REF, GitRepo
-from ci_local.manifest import JobSpec, Manifest
+from btrci.caches import CacheAttachments, default_cache_root
+from btrci.devices import DeviceNode
+from btrci.git_ops import NOTES_REF, GitRepo
+from btrci.manifest import JobSpec, Manifest
 
 
 def sanitize_job_filename(job_name: str) -> str:
@@ -61,7 +61,7 @@ def compute_input_digest(
         inputs_mode = "full-tree"
 
     vm_checkpoint_digest = ""
-    if node.kind == "svm":
+    if node.kind == "btrvm":
         vm_checkpoint_digest = node.checkpoint_digest or job.checkpoint or node.checkpoint
 
     container_image_digest = ""
@@ -107,13 +107,13 @@ class ReceiptStore:
         if shared_root is not None:
             self.shared_root = shared_root
         else:
-            env_dir = os.environ.get("CI_LOCAL_RECEIPTS_DIR", "").strip()
+            env_dir = os.environ.get("BTRCI_RECEIPTS_DIR", "").strip()
             self.shared_root = (
                 Path(env_dir).expanduser() if env_dir else (default_cache_root() / "receipts")
             )
 
     def tree_dir(self, tree_hash: str) -> Path:
-        return self.git_repo.common_dir() / "ci-local" / "trees" / tree_hash
+        return self.git_repo.common_dir() / "btrci" / "trees" / tree_hash
 
     def tree_receipt_path(self, tree_hash: str, job_name: str) -> Path:
         return self.tree_dir(tree_hash) / sanitize_job_filename(job_name)
@@ -219,7 +219,7 @@ class ReceiptStore:
         ):
             return DedupeHit(source="repo-tree", receipt=local_doc)
 
-        # 2. Shared content-addressed receipt index (`~/.cache/ci-local/receipts/`)
+        # 2. Shared content-addressed receipt index (`~/.cache/btrci/receipts/`)
         shared_doc = self._read_json(self.shared_receipt_path(input_hash))
         if shared_doc and (
             shared_doc.get("status", "passed") == "passed"
@@ -228,7 +228,7 @@ class ReceiptStore:
         ):
             return DedupeHit(source="shared-index", receipt=shared_doc)
 
-        # 3. Git notes (`refs/notes/ci-local`) on HEAD or same-tree commits
+        # 3. Git notes (`refs/notes/btrci`) on HEAD or same-tree commits
         for note in self.read_notes_receipts(commit, tree_hash):
             if self._receipt_matches(
                 note,
@@ -433,7 +433,7 @@ class InFlightLease:
         if leases_dir is not None:
             self.leases_dir = leases_dir
         else:
-            env_dir = os.environ.get("CI_LOCAL_LEASES_DIR", "").strip()
+            env_dir = os.environ.get("BTRCI_LEASES_DIR", "").strip()
             self.leases_dir = (
                 Path(env_dir).expanduser() if env_dir else (default_cache_root() / "leases")
             )
@@ -507,7 +507,7 @@ class InFlightLease:
         owner_pid = int(meta["pid"]) if meta and "pid" in meta else None
         log_path = Path(meta["log_path"]) if meta and "log_path" in meta else self.log_path
         writer(
-            f"ci-local: {self.job_name}: attaching to in-flight run "
+            f"btrci: {self.job_name}: attaching to in-flight run "
             f"(pid {owner_pid}, log {log_path})\n"
         )
 

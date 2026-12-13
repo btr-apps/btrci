@@ -25,4 +25,4 @@ jobs:
       - uses: DeterminateSystems/nix-installer-action@v16
       - name: run every check
         if: ${{ !contains(fromJSON(needs.local.outputs.passed), 'local/linux-x86_64/checks') }}
-        run: ci/checks.sh
+        run: .github/ci/checks.sh

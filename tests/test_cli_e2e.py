@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ci_local.git_ops import current_os_arch
+from btrci.git_ops import current_os_arch
 from conftest import git, make_python_executable
 
 
@@ -38,8 +38,8 @@ proc = subprocess.run(remote_cmd, shell=True, stdin=sys.stdin, env=env)
 sys.exit(proc.returncode)
 """,
     )
-    fake_svm = make_python_executable(
-        bin_dir / "fake-svm",
+    fake_btrvm = make_python_executable(
+        bin_dir / "fake-btrvm",
         """import subprocess, sys
 # Run the guest command after `--` locally for test verification
 idx = sys.argv.index("--")
@@ -113,7 +113,7 @@ capabilities = {{ os = ["linux"], arch = ["x86_64"], gpu = ["nvidia-cuda"], isol
 wake = {{ power_hook = "{power_hook}" }}
 
 [nodes.win11-vfio]
-kind = "svm"
+kind = "btrvm"
 parent = "FRACTAL-NORTH"
 cpus = 8
 ram_gib = 24
@@ -127,11 +127,11 @@ capabilities = {{ os = ["windows"], arch = ["x86_64"], gpu = ["d3d12"], isolatio
     )
 
     run_env = dict(env)
-    run_env["CI_LOCAL_DEVICES"] = str(devices)
-    run_env["CI_LOCAL_SSH_BIN"] = str(fake_ssh)
-    run_env["CI_LOCAL_SVM_BIN"] = str(fake_svm)
+    run_env["BTRCI_DEVICES"] = str(devices)
+    run_env["BTRCI_SSH_BIN"] = str(fake_ssh)
+    run_env["BTRCI_BTRVM_BIN"] = str(fake_btrvm)
 
-    # 1. Inspect `ci-local plan --json`
+    # 1. Inspect `btrci plan --json`
     plan_res = run_cli(work, ["plan", "--json"], extra_env=run_env, check=True)
     plan_doc = json.loads(plan_res.stdout)
     assert plan_doc["wake_order"] == ["FRACTAL-NORTH"]
@@ -140,7 +140,7 @@ capabilities = {{ os = ["windows"], arch = ["x86_64"], gpu = ["d3d12"], isolatio
     assert by_job["win-gpu"]["wake_hops"] == ["FRACTAL-NORTH"]
     assert by_job["win-gpu"]["checkpoint"] == "win11-dev-d3d12"
     assert by_job["win-gpu"]["guest_shell"] == "pwsh"
-    assert any(s.startswith("btrcc:") for s in by_job["win-gpu"]["svm_shares"])
+    assert any(s.startswith("btrcc:") for s in by_job["win-gpu"]["btrvm_shares"])
 
     # 2. Run in parallel with `--wake`: wakes FRACTAL-NORTH via power_hook, runs all 3 platforms,
     #    and serializes `gpu-linux` & `win-gpu` via host-scoped `gpu:nvidia` lock!
@@ -175,13 +175,13 @@ capabilities = {{ os = ["windows"], arch = ["x86_64"], gpu = ["d3d12"], isolatio
     first_tag = trace[0].split("-", 1)[1]
     assert trace[1] == f"end-{first_tag}", f"gpu:nvidia jobs overlapped: {trace}"
 
-    # 3. `ci-local status` shows all 3 platforms
+    # 3. `btrci status` shows all 3 platforms
     status_res = run_cli(work, ["status"], extra_env=run_env, check=True)
     assert f"local/{os_name}-{arch}/local-unit" in status_res.stdout
     assert "local/linux-x86_64/gpu-linux" in status_res.stdout
     assert "local/windows-x86_64/win-gpu" in status_res.stdout
 
-    # 4. `ci-local push` publishes ALL THREE platform statuses!
+    # 4. `btrci push` publishes ALL THREE platform statuses!
     run_cli(work, ["push", "-q", "origin", "main"], extra_env=run_env, check=True)
     posted_text = posted.read_text(encoding="utf-8")
     assert (

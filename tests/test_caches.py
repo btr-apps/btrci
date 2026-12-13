@@ -8,14 +8,14 @@ from typing import Any
 
 import pytest
 
-from ci_local.caches import (
+from btrci.caches import (
     CacheError,
     parse_cache_selection,
     resolve_job_caches,
 )
-from ci_local.devices import DeviceNode
-from ci_local.git_ops import current_os_arch
-from ci_local.manifest import CacheSpec, JobSpec, Manifest
+from btrci.devices import DeviceNode
+from btrci.git_ops import current_os_arch
+from btrci.manifest import CacheSpec, JobSpec, Manifest
 from conftest import git
 
 
@@ -71,7 +71,7 @@ def test_parse_cache_selection_variants() -> None:
         parse_cache_selection(["none", "btrcc"])
 
 
-def test_cache_mounts_for_podman_svm_and_host(tmp_path: Path) -> None:
+def test_cache_mounts_for_podman_btrvm_and_host(tmp_path: Path) -> None:
     manifest = _sample_manifest(tmp_path / "fleet.toml")
     job = manifest.jobs["build"]
     host = DeviceNode(
@@ -86,9 +86,9 @@ def test_cache_mounts_for_podman_svm_and_host(tmp_path: Path) -> None:
         parent="FRACTAL-NORTH",
         image="dev:latest",
     )
-    svm = DeviceNode(
+    btrvm = DeviceNode(
         name="win11-x64",
-        kind="svm",
+        kind="btrvm",
         parent="FRACTAL-NORTH",
         vm_dir="/vms/win11",
         guest_shell="pwsh",
@@ -115,17 +115,17 @@ def test_cache_mounts_for_podman_svm_and_host(tmp_path: Path) -> None:
     assert "ZIG_GLOBAL_CACHE_DIR" in sub_att.unset_env
     assert "NIX_EXTRA_SUBSTITUTERS" in sub_att.unset_env
 
-    # SVM default respects shared_caches + URL caches
-    svm_att = resolve_job_caches(manifest, job, host, svm, parse_cache_selection())
-    assert "btrcc:/fast/nvme/btrcc:rw" in svm_att.svm_shares
-    assert "zig:/srv/cache/zig:overlay" in svm_att.svm_shares
+    # BTRVM default respects shared_caches + URL caches
+    btrvm_att = resolve_job_caches(manifest, job, host, btrvm, parse_cache_selection())
+    assert "btrcc:/fast/nvme/btrcc:rw" in btrvm_att.btrvm_shares
+    assert "zig:/srv/cache/zig:overlay" in btrvm_att.btrvm_shares
 
     # --no-cache clears mounts and unsets all declared cache envs
     cold_att = resolve_job_caches(manifest, job, host, podman, parse_cache_selection(no_cache=True))
     assert cold_att.cache_mode == "none"
     assert cold_att.podman_mounts == ()
-    assert cold_att.svm_shares == ()
-    assert cold_att.env == {"CI_LOCAL_CACHE_MODE": "none"}
+    assert cold_att.btrvm_shares == ()
+    assert cold_att.env == {"BTRCI_CACHE_MODE": "none"}
     assert set(cold_att.unset_env) == {
         "BTRC_TEST_COMPILER_CACHE",
         "NIX_EXTRA_SUBSTITUTERS",
@@ -156,7 +156,7 @@ path = "{tmp_path / "btrcc-cache"}"
 env = "BTRC_TEST_COMPILER_CACHE"
 
 [jobs.inspect]
-run = "printf '%s|%s\\n' \\"${{CI_LOCAL_CACHE_MODE:-}}\\" \\"${{BTRC_TEST_COMPILER_CACHE:-UNSET}}\\" > {out_file}"
+run = "printf '%s|%s\\n' \\"${{BTRCI_CACHE_MODE:-}}\\" \\"${{BTRC_TEST_COMPILER_CACHE:-UNSET}}\\" > {out_file}"
 requires = {{ os = "{os_name}", arch = "{arch}", isolation = "bare-metal" }}
 """,
         encoding="utf-8",
@@ -172,7 +172,7 @@ requires = {{ os = "{os_name}", arch = "{arch}", isolation = "bare-metal" }}
     warm_line = out_file.read_text(encoding="utf-8").strip()
     assert warm_line == f"selected:btrcc|{tmp_path / 'btrcc-cache'}"
     warm_receipt = json.loads(
-        (work / ".git/ci-local/trees" / tree / "inspect.json").read_text(encoding="utf-8")
+        (work / ".git/btrci/trees" / tree / "inspect.json").read_text(encoding="utf-8")
     )
     assert warm_receipt["cache_mode"] == "selected:btrcc"
 
@@ -181,7 +181,7 @@ requires = {{ os = "{os_name}", arch = "{arch}", isolation = "bare-metal" }}
     cold_line = out_file.read_text(encoding="utf-8").strip()
     assert cold_line == "none|UNSET"
     cold_receipt = json.loads(
-        (work / ".git/ci-local/trees" / tree / "inspect.json").read_text(encoding="utf-8")
+        (work / ".git/btrci/trees" / tree / "inspect.json").read_text(encoding="utf-8")
     )
     assert cold_receipt["cache_mode"] == "none"
     assert cold_receipt["input_hash"] != warm_receipt["input_hash"]

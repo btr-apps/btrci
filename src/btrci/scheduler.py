@@ -13,24 +13,24 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
-from ci_local.caches import (
+from btrci.caches import (
     CacheAttachments,
     CacheSelection,
     apply_cache_env,
     resolve_job_caches,
 )
-from ci_local.dedupe import (
+from btrci.dedupe import (
     DedupeHit,
     InFlightLease,
     ReceiptStore,
     compute_input_digest,
 )
-from ci_local.devices import DeviceGraph, DeviceNode
-from ci_local.executors import execute_on_node
-from ci_local.git_ops import GitRepo, current_platform
-from ci_local.github import query_passed_statuses, retract_published
-from ci_local.manifest import JobSpec, Manifest
-from ci_local.wake import WakeResult, wake_node
+from btrci.devices import DeviceGraph, DeviceNode
+from btrci.executors import execute_on_node
+from btrci.git_ops import GitRepo, current_platform
+from btrci.github import query_passed_statuses, retract_published
+from btrci.manifest import JobSpec, Manifest
+from btrci.wake import WakeResult, wake_node
 
 
 class ScheduleError(RuntimeError):
@@ -70,7 +70,7 @@ class PlannedJob:
             "vm_image": self.job.vm_image or (self.node.vm_image if self.node else ""),
             "checkpoint": (self.job.checkpoint or (self.node.checkpoint if self.node else "")),
             "guest_shell": (self.job.guest_shell or (self.node.guest_shell if self.node else ""))
-            if self.node and self.node.kind == "svm"
+            if self.node and self.node.kind == "btrvm"
             else "",
             "container_image": (
                 self.node.image if self.node and self.node.kind == "podman" else ""
@@ -80,7 +80,7 @@ class PlannedJob:
             "cache_mode": (self.attachments.cache_mode if self.attachments else "default"),
             "caches": self.attachments.summary() if self.attachments else [],
             "podman_mounts": (list(self.attachments.podman_mounts) if self.attachments else []),
-            "svm_shares": (list(self.attachments.svm_shares) if self.attachments else []),
+            "btrvm_shares": (list(self.attachments.btrvm_shares) if self.attachments else []),
             "dedupe_source": self.dedupe_hit.source if self.dedupe_hit else None,
             "reason": self.reason,
         }
@@ -123,7 +123,7 @@ class ExecutionPlan:
 
     def format_text(self) -> str:
         lines = [
-            f"ci-local plan: {self.commit[:12]} (tree {self.tree_hash[:12]}, "
+            f"btrci plan: {self.commit[:12]} (tree {self.tree_hash[:12]}, "
             f"schema {self.schema}, cache={self.cache_mode})"
         ]
         if self.wake_order:
@@ -151,10 +151,10 @@ class ExecutionPlan:
                 details.append(f"wake={','.join(item.wake_hops)}")
             if item.node.kind == "podman" and item.node.image:
                 details.append(f"image={item.node.image}")
-            if item.node.kind == "svm":
+            if item.node.kind == "btrvm":
                 cp = item.job.checkpoint or item.node.checkpoint
                 sh = item.job.guest_shell or item.node.guest_shell
-                details.append(f"svm={item.node.vm_dir or item.node.vm_image}")
+                details.append(f"btrvm={item.node.vm_dir or item.node.vm_image}")
                 if cp:
                     details.append(f"checkpoint={cp}")
                 if sh:
@@ -182,9 +182,9 @@ def _toposort_jobs(manifest: Manifest, selected_names: list[str]) -> list[JobSpe
         if name in visited:
             return
         if name in visiting:
-            raise ScheduleError(f"ci-local: dependency cycle involving job '{name}'")
+            raise ScheduleError(f"btrci: dependency cycle involving job '{name}'")
         if name not in manifest.jobs:
-            raise ScheduleError(f"ci-local: unknown dependency '{name}' in {manifest.path}")
+            raise ScheduleError(f"btrci: unknown dependency '{name}' in {manifest.path}")
         visiting.add(name)
         job = manifest.jobs[name]
         for dep in job.depends_on:
@@ -222,12 +222,12 @@ def build_plan(
         for name in job_names:
             if name not in manifest.jobs:
                 raise ScheduleError(
-                    f"ci-local: {rel_manifest} names no job {name}; "
+                    f"btrci: {rel_manifest} names no job {name}; "
                     f"it names: {', '.join(manifest.jobs)}"
                 )
             if manifest.is_legacy and not graph.configured and manifest.jobs[name].platform != here:
                 raise ScheduleError(
-                    f"ci-local: {name} is a {manifest.jobs[name].platform} job "
+                    f"btrci: {name} is a {manifest.jobs[name].platform} job "
                     f"and this is {here}; a pass here would not stand in for it"
                 )
         chosen_names = list(job_names)
@@ -422,17 +422,17 @@ def execute_plan(
     """Execute a resolved `ExecutionPlan`, enforcing clean tree, wake, locks, and dedupe."""
     if not git_repo.is_clean():
         raise ScheduleError(
-            "ci-local: the tree has changes or untracked files; "
+            "btrci: the tree has changes or untracked files; "
             "a pass is recorded for a commit, so commit or remove them first"
         )
 
     unmatched = [item for item in plan.items if item.action == "unmatched"]
     if unmatched and (explicit_jobs or len(unmatched) == len(plan.items)):
         names = ", ".join(f"{u.job.name} ({u.reason})" for u in unmatched)
-        raise ScheduleError(f"ci-local: unmatched job(s): {names}")
+        raise ScheduleError(f"btrci: unmatched job(s): {names}")
     for item in unmatched:
         print(
-            f"ci-local: skipping unmatched job {item.job.name}: {item.reason}",
+            f"btrci: skipping unmatched job {item.job.name}: {item.reason}",
             file=sys.stderr,
             flush=True,
         )
@@ -469,7 +469,7 @@ def execute_plan(
                 attachments=item.attachments,
             )
             print(
-                f"ci-local: {item.job.name}: skipped (dedupe hit via {item.dedupe_hit.source}, "
+                f"btrci: {item.job.name}: skipped (dedupe hit via {item.dedupe_hit.source}, "
                 f"digest {item.input_hash[:12]})",
                 flush=True,
             )
@@ -490,7 +490,7 @@ def execute_plan(
             ssh_chain = graph.ssh_hops(host_name)
             jumps = ssh_chain[:-1] if len(ssh_chain) > 1 else []
             res = wake_fn(hop_node, jump_hosts=jumps)
-            print(f"ci-local: wake {host_name}: {res.message}", flush=True)
+            print(f"btrci: wake {host_name}: {res.message}", flush=True)
             if not res.ready:
                 return 2 if res.state == "initrd-luks-locked" else 1
 
@@ -535,7 +535,7 @@ def _execute_legacy_local(
             if lease_res.attached:
                 finished = [(item, int(lease_res.exit_code or 0), int(time.time() - started))]
             else:
-                print(f"ci-local: {item.job.name}: {item.job.run}", flush=True)
+                print(f"btrci: {item.job.name}: {item.job.run}", flush=True)
                 run_env = apply_cache_env(dict(os.environ), item.attachments)
                 try:
                     code = _run_local_with_lease_log(
@@ -549,7 +549,7 @@ def _execute_legacy_local(
             for item in group:
                 assert item.attachments is not None
                 run_env = apply_cache_env(dict(os.environ), item.attachments)
-                print(f"ci-local: {item.job.name}: {item.job.run}", flush=True)
+                print(f"btrci: {item.job.name}: {item.job.run}", flush=True)
                 proc = subprocess.Popen(
                     item.job.run,
                     shell=True,
@@ -561,13 +561,13 @@ def _execute_legacy_local(
 
         if git_repo.head() != commit:
             names = " and ".join(i.job.name for i in group)
-            raise ScheduleError(f"ci-local: HEAD moved during {names}; nothing recorded")
+            raise ScheduleError(f"btrci: HEAD moved during {names}; nothing recorded")
 
         left = git_repo.status_porcelain()
         if left and not littered:
             names = " or ".join(i.job.name for i in group)
             print(
-                f"ci-local: {names} left the tree changed:\n{left}",
+                f"btrci: {names} left the tree changed:\n{left}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -578,18 +578,18 @@ def _execute_legacy_local(
                 earlier = store.forget(tree_hash, item.job.name, item.input_hash)
                 _retract_if_published(git_repo, earlier, preferred_remote, socket.gethostname())
                 print(
-                    f"ci-local: {item.job.name} FAILED (exit {code}); nothing recorded",
+                    f"btrci: {item.job.name} FAILED (exit {code}); nothing recorded",
                     flush=True,
                 )
             elif littered:
                 print(
-                    f"ci-local: {item.job.name} passed, but {littered} had left "
+                    f"btrci: {item.job.name} passed, but {littered} had left "
                     "the tree changed before it ran; nothing recorded",
                     flush=True,
                 )
             elif left:
                 print(
-                    f"ci-local: {item.job.name} passed but the tree is changed; nothing recorded",
+                    f"btrci: {item.job.name} passed but the tree is changed; nothing recorded",
                     flush=True,
                 )
             else:
@@ -610,7 +610,7 @@ def _execute_legacy_local(
                     f" (first run: {entry['seconds']} s)" if entry["seconds"] != seconds else ""
                 )
                 print(
-                    f"ci-local: {item.job.name} passed in {seconds} s; "
+                    f"btrci: {item.job.name} passed in {seconds} s; "
                     f"recorded for {commit[:12]}{first_suffix}",
                     flush=True,
                 )
@@ -739,7 +739,7 @@ def _execute_dag(
         else:
             route = " -> ".join(item.path)
             print(
-                f"ci-local: {item.job.name} [{route}]: {item.job.run}",
+                f"btrci: {item.job.name} [{route}]: {item.job.run}",
                 flush=True,
             )
             code = 1
@@ -766,7 +766,7 @@ def _execute_dag(
         if item.node.is_local_host:
             if git_repo.head() != commit:
                 print(
-                    f"ci-local: HEAD moved during {item.job.name}; nothing recorded",
+                    f"btrci: HEAD moved during {item.job.name}; nothing recorded",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -775,7 +775,7 @@ def _execute_dag(
             if left:
                 local_dirty = True
                 print(
-                    f"ci-local: {item.job.name} left the tree changed:\n{left}",
+                    f"btrci: {item.job.name} left the tree changed:\n{left}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -784,14 +784,14 @@ def _execute_dag(
             earlier = store.forget(tree_hash, item.job.name, item.input_hash)
             _retract_if_published(git_repo, earlier, preferred_remote, host_name)
             print(
-                f"ci-local: {item.job.name} FAILED (exit {code}); nothing recorded",
+                f"btrci: {item.job.name} FAILED (exit {code}); nothing recorded",
                 flush=True,
             )
             return code
 
         if local_dirty:
             print(
-                f"ci-local: {item.job.name} passed but the tree is changed; nothing recorded",
+                f"btrci: {item.job.name} passed but the tree is changed; nothing recorded",
                 flush=True,
             )
             return 1
@@ -813,7 +813,7 @@ def _execute_dag(
         first_suffix = f" (first run: {entry['seconds']} s)" if entry["seconds"] != seconds else ""
         tag = " (attached)" if lease_res.attached else ""
         print(
-            f"ci-local: {item.job.name} passed in {seconds} s{tag}; "
+            f"btrci: {item.job.name} passed in {seconds} s{tag}; "
             f"recorded for {commit[:12]}{first_suffix}",
             flush=True,
         )
@@ -829,7 +829,7 @@ def _execute_dag(
                         completed[name] = 1
                         failed.append(name)
                         print(
-                            f"ci-local: {dropped.job.name}: skipped because dependency failed",
+                            f"btrci: {dropped.job.name}: skipped because dependency failed",
                             file=sys.stderr,
                             flush=True,
                         )
@@ -852,7 +852,7 @@ def _execute_dag(
                                 rc = f.result()
                             except Exception as exc:
                                 print(
-                                    f"ci-local: {finished_item.job.name} error: {exc}",
+                                    f"btrci: {finished_item.job.name} error: {exc}",
                                     file=sys.stderr,
                                     flush=True,
                                 )
@@ -869,7 +869,7 @@ def _execute_dag(
 
                 if pending and not in_flight and not launched:
                     raise ScheduleError(
-                        "ci-local: scheduler deadlock; remaining jobs cannot satisfy locks or dependencies: "
+                        "btrci: scheduler deadlock; remaining jobs cannot satisfy locks or dependencies: "
                         + ", ".join(pending)
                     )
 

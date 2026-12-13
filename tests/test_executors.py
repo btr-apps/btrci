@@ -1,4 +1,4 @@
-"""Tests for SSH (ephemeral worktree from git bundle), Podman, and SVM executors."""
+"""Tests for SSH (ephemeral worktree from git bundle), Podman, and BTRVM executors."""
 
 from __future__ import annotations
 
@@ -8,11 +8,11 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from ci_local.caches import parse_cache_selection, resolve_job_caches
-from ci_local.devices import load_devices_toml
-from ci_local.executors import build_podman_argv, build_svm_argv, execute_on_node
-from ci_local.git_ops import GitRepo
-from ci_local.manifest import load_fleet_toml
+from btrci.caches import parse_cache_selection, resolve_job_caches
+from btrci.devices import load_devices_toml
+from btrci.executors import build_podman_argv, build_btrvm_argv, execute_on_node
+from btrci.git_ops import GitRepo
+from btrci.manifest import load_fleet_toml
 from conftest import git, make_python_executable
 
 
@@ -97,7 +97,7 @@ capabilities = {{ os = ["linux"], arch = ["x86_64"], isolation = ["bare-metal"] 
     attachments = resolve_job_caches(manifest, job, node, node, parse_cache_selection())
 
     exec_env = dict(env)
-    exec_env["CI_LOCAL_SSH_BIN"] = str(fake_ssh)
+    exec_env["BTRCI_SSH_BIN"] = str(fake_ssh)
     outcome = execute_on_node(
         git_repo=git_repo,
         graph=graph,
@@ -120,7 +120,7 @@ capabilities = {{ os = ["linux"], arch = ["x86_64"], isolation = ["bare-metal"] 
     assert "agent@192.168.50.67" in ssh_log.read_text(encoding="utf-8")
 
 
-def test_podman_and_svm_executors_pass_mounts_checkpoints_and_guest_shells(
+def test_podman_and_btrvm_executors_pass_mounts_checkpoints_and_guest_shells(
     git_repo_env: dict[str, Any], tmp_path: Path
 ) -> None:
     work: Path = git_repo_env["work"]
@@ -128,7 +128,7 @@ def test_podman_and_svm_executors_pass_mounts_checkpoints_and_guest_shells(
     bin_dir: Path = git_repo_env["bin_dir"]
 
     podman_log = tmp_path / "podman.json"
-    svm_log = tmp_path / "svm.json"
+    btrvm_log = tmp_path / "btrvm.json"
 
     fake_podman = make_python_executable(
         bin_dir / "fake-podman",
@@ -137,10 +137,10 @@ with open({str(podman_log)!r}, "w", encoding="utf-8") as fh:
     json.dump(sys.argv[1:], fh)
 """,
     )
-    fake_svm = make_python_executable(
-        bin_dir / "fake-svm",
+    fake_btrvm = make_python_executable(
+        bin_dir / "fake-btrvm",
         f"""import json, sys
-with open({str(svm_log)!r}, "w", encoding="utf-8") as fh:
+with open({str(btrvm_log)!r}, "w", encoding="utf-8") as fh:
     json.dump(sys.argv[1:], fh)
 """,
     )
@@ -193,9 +193,9 @@ extra_args = ["--init", "--security-opt", "seccomp=unconfined"]
 capabilities = { os = ["linux"], arch = ["x86_64"], isolation = ["sandbox"] }
 
 [nodes.win11-dev-x64]
-kind = "svm"
+kind = "btrvm"
 parent = "host0"
-vm_dir = "/var/lib/svm/win11-dev-x64"
+vm_dir = "/var/lib/btrvm/win11-dev-x64"
 vm_image = "windows11-x64-btrc"
 checkpoint = "win11-dev-ready"
 guest_shell = "pwsh"
@@ -212,8 +212,8 @@ capabilities = { os = ["windows"], arch = ["x86_64"], isolation = ["vm-ephemeral
 
     exec_env = dict(env)
     exec_env["PYTEST_WORKERS"] = "4"
-    exec_env["CI_LOCAL_PODMAN_BIN"] = str(fake_podman)
-    exec_env["CI_LOCAL_SVM_BIN"] = str(fake_svm)
+    exec_env["BTRCI_PODMAN_BIN"] = str(fake_podman)
+    exec_env["BTRCI_BTRVM_BIN"] = str(fake_btrvm)
 
     # Podman execution
     pod_node = graph.nodes["podman-x64"]
@@ -242,37 +242,37 @@ capabilities = { os = ["windows"], arch = ["x86_64"], isolation = ["vm-ephemeral
     assert "PYTEST_WORKERS=4" in pod_argv
     assert pod_argv[-3:] == ["sh", "-c", "make test-shard-unit"]
 
-    # SVM execution with checkpoint, pwsh guest shell, and --share caches
-    svm_node = graph.nodes["win11-dev-x64"]
-    svm_job = manifest.jobs["win-native"]
-    svm_att = resolve_job_caches(
-        manifest, svm_job, graph.nodes["host0"], svm_node, parse_cache_selection()
+    # BTRVM execution with checkpoint, pwsh guest shell, and --share caches
+    btrvm_node = graph.nodes["win11-dev-x64"]
+    btrvm_job = manifest.jobs["win-native"]
+    btrvm_att = resolve_job_caches(
+        manifest, btrvm_job, graph.nodes["host0"], btrvm_node, parse_cache_selection()
     )
-    svm_res = execute_on_node(
+    btrvm_res = execute_on_node(
         git_repo=git_repo,
         graph=graph,
-        node=svm_node,
-        job=svm_job,
+        node=btrvm_node,
+        job=btrvm_job,
         commit=commit,
-        attachments=svm_att,
+        attachments=btrvm_att,
         base_env=exec_env,
     )
-    assert svm_res.exit_code == 0
-    svm_argv = json.loads(svm_log.read_text(encoding="utf-8"))
-    assert svm_argv[:2] == ["run-ephemeral", "/var/lib/svm/win11-dev-x64"]
-    assert "--checkpoint" in svm_argv
-    assert svm_argv[svm_argv.index("--checkpoint") + 1] == "win11-dev-ready"
-    assert svm_argv[svm_argv.index("--guest-shell") + 1] == "pwsh"
-    assert f"workspace:{work}:rw" in svm_argv
-    assert f"btrcc:{tmp_path / 'cache-btrcc'}:rw" in svm_argv
-    assert svm_argv[-2:] == ["--", "python -m pytest tests/unit/test_win.py"]
+    assert btrvm_res.exit_code == 0
+    btrvm_argv = json.loads(btrvm_log.read_text(encoding="utf-8"))
+    assert btrvm_argv[:2] == ["run-ephemeral", "/var/lib/btrvm/win11-dev-x64"]
+    assert "--checkpoint" in btrvm_argv
+    assert btrvm_argv[btrvm_argv.index("--checkpoint") + 1] == "win11-dev-ready"
+    assert btrvm_argv[btrvm_argv.index("--guest-shell") + 1] == "pwsh"
+    assert f"workspace:{work}:rw" in btrvm_argv
+    assert f"btrcc:{tmp_path / 'cache-btrcc'}:rw" in btrvm_argv
+    assert btrvm_argv[-2:] == ["--", "python -m pytest tests/unit/test_win.py"]
 
     # Also verify cmd and sh guest shell argv formatting
-    cmd_argv = build_svm_argv(
-        node=svm_node,
+    cmd_argv = build_btrvm_argv(
+        node=btrvm_node,
         job=manifest.jobs["win-native"].__class__(name="win-cmd", run="dir", guest_shell="cmd"),
         workdir=str(work),
-        attachments=svm_att,
+        attachments=btrvm_att,
         env=exec_env,
     )
     assert cmd_argv[cmd_argv.index("--guest-shell") + 1] == "cmd"
@@ -290,7 +290,7 @@ capabilities = { os = ["windows"], arch = ["x86_64"], isolation = ["vm-ephemeral
     assert isinstance(subprocess.CompletedProcess([], 0), subprocess.CompletedProcess)
 
 
-def test_remote_ssh_podman_and_svm_compose_ephemeral_worktree(
+def test_remote_ssh_podman_and_btrvm_compose_ephemeral_worktree(
     git_repo_env: dict[str, Any], tmp_path: Path
 ) -> None:
     work: Path = git_repo_env["work"]
@@ -300,7 +300,7 @@ def test_remote_ssh_podman_and_svm_compose_ephemeral_worktree(
     remote_home.mkdir()
     ssh_log = tmp_path / "ssh-nested.log"
     podman_log = tmp_path / "remote-podman.json"
-    svm_log = tmp_path / "remote-svm.json"
+    btrvm_log = tmp_path / "remote-btrvm.json"
 
     fake_ssh = _make_fake_ssh(bin_dir, remote_home, ssh_log)
     fake_podman = make_python_executable(
@@ -310,10 +310,10 @@ with open({str(podman_log)!r}, "w", encoding="utf-8") as fh:
     json.dump(sys.argv[1:], fh)
 """,
     )
-    fake_svm = make_python_executable(
-        bin_dir / "fake-svm-remote",
+    fake_btrvm = make_python_executable(
+        bin_dir / "fake-btrvm-remote",
         f"""import json, sys
-with open({str(svm_log)!r}, "w", encoding="utf-8") as fh:
+with open({str(btrvm_log)!r}, "w", encoding="utf-8") as fh:
     json.dump(sys.argv[1:], fh)
 """,
     )
@@ -327,7 +327,7 @@ repo = "owner/project"
 run = "echo in-podman"
 requires = { os = "linux", arch = "x86_64", isolation = "sandbox" }
 
-[jobs.svm-remote]
+[jobs.btrvm-remote]
 run = "Write-Host ok"
 requires = { os = "windows", arch = "x86_64", isolation = "vm-ephemeral" }
 """,
@@ -356,7 +356,7 @@ image = "btrc-devcontainer:latest"
 capabilities = {{ os = ["linux"], arch = ["x86_64"], isolation = ["sandbox"] }}
 
 [nodes.win-fn]
-kind = "svm"
+kind = "btrvm"
 parent = "FRACTAL-NORTH"
 vm_dir = "/vms/win11"
 checkpoint = "win11-dev-ready"
@@ -372,9 +372,9 @@ capabilities = {{ os = ["windows"], arch = ["x86_64"], isolation = ["vm-ephemera
     commit = git_repo.head()
 
     exec_env = dict(env)
-    exec_env["CI_LOCAL_SSH_BIN"] = str(fake_ssh)
-    exec_env["CI_LOCAL_PODMAN_BIN"] = str(fake_podman)
-    exec_env["CI_LOCAL_SVM_BIN"] = str(fake_svm)
+    exec_env["BTRCI_SSH_BIN"] = str(fake_ssh)
+    exec_env["BTRCI_PODMAN_BIN"] = str(fake_podman)
+    exec_env["BTRCI_BTRVM_BIN"] = str(fake_btrvm)
 
     pod_att = resolve_job_caches(
         manifest,
@@ -396,26 +396,26 @@ capabilities = {{ os = ["windows"], arch = ["x86_64"], isolation = ["vm-ephemera
     pod_args = json.loads(podman_log.read_text(encoding="utf-8"))
     assert any(str(remote_home / "work") in a and a.endswith(":/workspace") for a in pod_args)
 
-    svm_att = resolve_job_caches(
+    btrvm_att = resolve_job_caches(
         manifest,
-        manifest.jobs["svm-remote"],
+        manifest.jobs["btrvm-remote"],
         graph.nodes["FRACTAL-NORTH"],
         graph.nodes["win-fn"],
         parse_cache_selection(),
     )
-    r_svm = execute_on_node(
+    r_btrvm = execute_on_node(
         git_repo=git_repo,
         graph=graph,
         node=graph.nodes["win-fn"],
-        job=manifest.jobs["svm-remote"],
+        job=manifest.jobs["btrvm-remote"],
         commit=commit,
-        attachments=svm_att,
+        attachments=btrvm_att,
         base_env=exec_env,
     )
-    assert r_svm.exit_code == 0
-    svm_args = json.loads(svm_log.read_text(encoding="utf-8"))
+    assert r_btrvm.exit_code == 0
+    btrvm_args = json.loads(btrvm_log.read_text(encoding="utf-8"))
     assert any(
-        a.startswith(f"workspace:{remote_home / 'work'}") and a.endswith(":rw") for a in svm_args
+        a.startswith(f"workspace:{remote_home / 'work'}") and a.endswith(":rw") for a in btrvm_args
     )
-    assert svm_args[svm_args.index("--guest-shell") + 1] == "pwsh"
+    assert btrvm_args[btrvm_args.index("--guest-shell") + 1] == "pwsh"
     assert list((remote_home / "work").iterdir()) == []

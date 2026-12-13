@@ -1,4 +1,4 @@
-"""Job executors for local, SSH (ephemeral worktree from git bundle), Podman, and SVM."""
+"""Job executors for local, SSH (ephemeral worktree from git bundle), Podman, and BTRVM."""
 
 from __future__ import annotations
 
@@ -12,11 +12,11 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from ci_local.caches import CacheAttachments, apply_cache_env
-from ci_local.devices import DeviceGraph, DeviceNode
-from ci_local.git_ops import GitRepo
-from ci_local.manifest import JobSpec
-from ci_local.wake import ssh_command_prefix
+from btrci.caches import CacheAttachments, apply_cache_env
+from btrci.devices import DeviceGraph, DeviceNode
+from btrci.git_ops import GitRepo
+from btrci.manifest import JobSpec
+from btrci.wake import ssh_command_prefix
 
 
 @dataclass(frozen=True)
@@ -74,7 +74,7 @@ def _stream_subprocess(
             except subprocess.TimeoutExpired:
                 proc_p.kill()
                 proc_p.wait()
-                msg = "ci-local: job timed out\n"
+                msg = "btrci: job timed out\n"
                 sys.stderr.write(msg)
                 log_handle.write(msg)
                 log_handle.flush()
@@ -103,8 +103,8 @@ def build_podman_argv(
     """Build `podman run --rm ...` argv with workspace, node bind mounts, and selected caches."""
     binary = (
         podman_bin
-        or env.get("CI_LOCAL_PODMAN_BIN")
-        or os.environ.get("CI_LOCAL_PODMAN_BIN", "podman")
+        or env.get("BTRCI_PODMAN_BIN")
+        or os.environ.get("BTRCI_PODMAN_BIN", "podman")
     )
     argv = [binary, "run", "--rm"]
     argv.extend(node.extra_args)
@@ -123,17 +123,17 @@ def build_podman_argv(
     return argv
 
 
-def build_svm_argv(
+def build_btrvm_argv(
     *,
     node: DeviceNode,
     job: JobSpec,
     workdir: str,
     attachments: CacheAttachments,
     env: dict[str, str],
-    svm_bin: str | None = None,
+    btrvm_bin: str | None = None,
 ) -> list[str]:
-    """Build `svm run-ephemeral` argv with checkpoint, guest shell, and cache shares."""
-    binary = svm_bin or env.get("CI_LOCAL_SVM_BIN") or os.environ.get("CI_LOCAL_SVM_BIN", "svm")
+    """Build `btrvm run-ephemeral` argv with checkpoint, guest shell, and cache shares."""
+    binary = btrvm_bin or env.get("BTRCI_BTRVM_BIN") or os.environ.get("BTRCI_BTRVM_BIN", "btrvm")
     checkpoint = job.checkpoint or node.checkpoint
     guest_shell = job.guest_shell or node.guest_shell or "sh"
     timeout_s = int(_job_timeout_s(job) or 1800)
@@ -144,7 +144,7 @@ def build_svm_argv(
     argv.extend(["--guest-shell", guest_shell])
     argv.extend(["--timeout", str(timeout_s)])
     argv.extend(["--share", f"workspace:{workdir}:rw"])
-    for share in attachments.svm_shares:
+    for share in attachments.btrvm_shares:
         argv.extend(["--share", share])
     for key, val in sorted(attachments.env.items()):
         argv.extend(["--env", f"{key}={val}"])
@@ -211,7 +211,7 @@ def execute_on_node(
     log_path: Path | None = None,
     base_env: dict[str, str] | None = None,
 ) -> ExecutionOutcome:
-    """Execute `job` on `node` (local, remote SSH, Podman, or SVM)."""
+    """Execute `job` on `node` (local, remote SSH, Podman, or BTRVM)."""
     started = time.time()
     host_node = graph.host_for(node.name)
     env_source = dict(os.environ if base_env is None else base_env)
@@ -243,27 +243,27 @@ def execute_on_node(
         argv = build_podman_argv(
             node=node,
             job=job,
-            workdir="__CI_LOCAL_WORKDIR__",
+            workdir="__BTRCI_WORKDIR__",
             attachments=attachments,
             env=env_source,
         )
         inner_cmd = " ".join(
             '"$RUN_DIR:/workspace"'
-            if part == "__CI_LOCAL_WORKDIR__:/workspace"
+            if part == "__BTRCI_WORKDIR__:/workspace"
             else shlex.quote(part)
             for part in argv
         )
-    elif node.kind == "svm":
-        argv = build_svm_argv(
+    elif node.kind == "btrvm":
+        argv = build_btrvm_argv(
             node=node,
             job=job,
-            workdir="__CI_LOCAL_WORKDIR__",
+            workdir="__BTRCI_WORKDIR__",
             attachments=attachments,
             env=env_source,
         )
         inner_cmd = " ".join(
             '"workspace:$RUN_DIR:rw"'
-            if part == "workspace:__CI_LOCAL_WORKDIR__:rw"
+            if part == "workspace:__BTRCI_WORKDIR__:rw"
             else shlex.quote(part)
             for part in argv
         )
@@ -279,13 +279,13 @@ def execute_on_node(
         allowlisted_env=allowlisted,
     )
 
-    with tempfile.TemporaryDirectory(prefix="ci-local-bundle-") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="btrci-bundle-") as tmpdir:
         bundle_path = Path(tmpdir) / f"{commit[:12]}.bundle"
         git_repo.create_bundle(commit, bundle_path)
         ssh_argv = ssh_command_prefix(
             host_node,
             jump_hosts=jump_hosts,
-            ssh_bin=env_source.get("CI_LOCAL_SSH_BIN"),
+            ssh_bin=env_source.get("BTRCI_SSH_BIN"),
         )
         ssh_argv.append(f"sh -c {shlex.quote(remote_script)}")
         exit_code = _stream_subprocess(
@@ -333,8 +333,8 @@ def _execute_locally(
             log_path=log_path,
             timeout=timeout,
         )
-    if node.kind == "svm":
-        argv = build_svm_argv(
+    if node.kind == "btrvm":
+        argv = build_btrvm_argv(
             node=node,
             job=job,
             workdir=str(repo_root),

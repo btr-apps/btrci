@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from ci_local.devices import DeviceNode
+from btrci.devices import DeviceNode
 
 _MAC_RE = re.compile(r"^[0-9a-fA-F]{12}$")
 
@@ -41,7 +41,7 @@ def build_magic_packet(mac: str) -> bytes:
     """Build a 102-byte Wake-on-LAN magic packet (6x 0xFF + 16x MAC)."""
     cleaned = mac.strip().replace(":", "").replace("-", "").replace(".", "")
     if not _MAC_RE.match(cleaned):
-        raise WakeError(f"ci-local: invalid MAC address '{mac}'")
+        raise WakeError(f"btrci: invalid MAC address '{mac}'")
     mac_bytes = bytes.fromhex(cleaned)
     return b"\xff" * 6 + mac_bytes * 16
 
@@ -84,8 +84,8 @@ def ssh_command_prefix(
 ) -> list[str]:
     endpoint = node.ssh
     if endpoint is None:
-        raise WakeError(f"ci-local: node '{node.name}' has no SSH transport")
-    binary = ssh_bin or os.environ.get("CI_LOCAL_SSH_BIN", "ssh")
+        raise WakeError(f"btrci: node '{node.name}' has no SSH transport")
+    binary = ssh_bin or os.environ.get("BTRCI_SSH_BIN", "ssh")
     cmd = [
         binary,
         "-o",
@@ -136,10 +136,10 @@ def probe_ssh(
 def run_power_hook(node: DeviceNode) -> subprocess.CompletedProcess[str]:
     endpoint = node.ssh
     env = dict(os.environ)
-    env["CI_LOCAL_WAKE_NODE"] = node.name
+    env["BTRCI_WAKE_NODE"] = node.name
     if endpoint is not None:
-        env["CI_LOCAL_WAKE_HOST"] = endpoint.host
-        env["CI_LOCAL_WAKE_USER"] = endpoint.user
+        env["BTRCI_WAKE_HOST"] = endpoint.host
+        env["BTRCI_WAKE_USER"] = endpoint.user
     return subprocess.run(
         node.wake.power_hook,
         shell=True,

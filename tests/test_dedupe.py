@@ -10,8 +10,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ci_local.dedupe import InFlightLease
-from ci_local.git_ops import current_os_arch, current_platform
+from btrci.dedupe import InFlightLease
+from btrci.git_ops import current_os_arch, current_platform
 from conftest import CLI_ENTRYPOINT, git
 
 
@@ -101,15 +101,15 @@ def test_shared_index_and_git_notes_dedupe_across_clones(
     # Run with --sync-notes on clone 1
     run_cli(work, ["run", "--sync-notes", "full"], extra_env=env, check=True)
     git(work, "push", "-q", "origin", "main", env=env)
-    git(work, "push", "-q", "origin", "refs/notes/ci-local:refs/notes/ci-local", env=env)
+    git(work, "push", "-q", "origin", "refs/notes/btrci:refs/notes/btrci", env=env)
 
     # Clone 2 uses an EMPTY shared cache dir, fetches git notes, and still gets a git-notes dedupe hit!
     clone2 = tmp_path / "clone2"
     git(tmp_path, "clone", "-q", str(origin), str(clone2), env=env)
-    git(clone2, "fetch", "-q", "origin", "refs/notes/ci-local:refs/notes/ci-local", env=env)
+    git(clone2, "fetch", "-q", "origin", "refs/notes/btrci:refs/notes/btrci", env=env)
 
     env_clone2 = dict(env)
-    env_clone2["CI_LOCAL_CACHE_DIR"] = str(tmp_path / "fresh-cache-2")
+    env_clone2["BTRCI_CACHE_DIR"] = str(tmp_path / "fresh-cache-2")
     p2 = run_cli(clone2, ["plan", "--json", "full"], extra_env=env_clone2, check=True)
     row = json.loads(p2.stdout)["plan"][0]
     assert row["action"] == "skip-cached"
@@ -167,7 +167,7 @@ def test_github_commit_status_dedupe_checks_owner(git_repo_env: dict[str, Any], 
 def test_inflight_lease_dedupe_concurrent_subprocesses(
     git_repo_env: dict[str, Any], tmp_path: Path
 ) -> None:
-    """Two concurrent `ci-local run` processes run the job ONCE and the second streams live logs."""
+    """Two concurrent `btrci run` processes run the job ONCE and the second streams live logs."""
     work: Path = git_repo_env["work"]
     env = dict(git_repo_env["env"])
     os_name, arch = current_os_arch()
@@ -244,10 +244,10 @@ def test_inflight_lease_recovers_after_owner_crash(tmp_path: Path) -> None:
 
 
 def test_digest_invalidates_on_checkpoint_and_container_image_digest(tmp_path: Path) -> None:
-    from ci_local.caches import CacheAttachments
-    from ci_local.dedupe import compute_input_digest
-    from ci_local.devices import DeviceNode
-    from ci_local.manifest import JobSpec, Manifest
+    from btrci.caches import CacheAttachments
+    from btrci.dedupe import compute_input_digest
+    from btrci.devices import DeviceNode
+    from btrci.manifest import JobSpec, Manifest
 
     manifest = Manifest(schema=2, path=tmp_path / "fleet.toml", repo="owner/repo", jobs={})
     empty_att = CacheAttachments(
@@ -256,30 +256,30 @@ def test_digest_invalidates_on_checkpoint_and_container_image_digest(tmp_path: P
         env={},
         unset_env=(),
         podman_mounts=(),
-        svm_shares=(),
+        btrvm_shares=(),
     )
-    svm_job = JobSpec(name="win", run="pytest", requires={"os": "windows", "arch": "x86_64"})
-    svm_v1 = DeviceNode(
+    btrvm_job = JobSpec(name="win", run="pytest", requires={"os": "windows", "arch": "x86_64"})
+    btrvm_v1 = DeviceNode(
         name="vm",
-        kind="svm",
+        kind="btrvm",
         parent="fn",
         vm_dir="/vms/w",
         checkpoint="ready",
         checkpoint_digest="sha256:aaa",
     )
-    svm_v2 = DeviceNode(
+    btrvm_v2 = DeviceNode(
         name="vm",
-        kind="svm",
+        kind="btrvm",
         parent="fn",
         vm_dir="/vms/w",
         checkpoint="ready",
         checkpoint_digest="sha256:bbb",
     )
     d1, _ = compute_input_digest(
-        manifest=manifest, job=svm_job, node=svm_v1, tree_hash="t1", attachments=empty_att
+        manifest=manifest, job=btrvm_job, node=btrvm_v1, tree_hash="t1", attachments=empty_att
     )
     d2, _ = compute_input_digest(
-        manifest=manifest, job=svm_job, node=svm_v2, tree_hash="t1", attachments=empty_att
+        manifest=manifest, job=btrvm_job, node=btrvm_v2, tree_hash="t1", attachments=empty_att
     )
     assert d1 != d2
 
@@ -308,7 +308,7 @@ def test_shared_receipt_index_hits_across_separate_clones_without_notes(
     run_cli(work, ["run", "full"], extra_env=env, check=True)
     git(work, "push", "-q", "origin", "main", env=env)
 
-    # Separate clone sharing the same CI_LOCAL_CACHE_DIR hits `shared-index` even without git notes!
+    # Separate clone sharing the same BTRCI_CACHE_DIR hits `shared-index` even without git notes!
     clone2 = tmp_path / "clone-shared"
     git(tmp_path, "clone", "-q", str(origin), str(clone2), env=env)
     p2 = run_cli(clone2, ["plan", "--json", "full"], extra_env=env, check=True)

@@ -6,8 +6,8 @@ import json
 from pathlib import Path
 from typing import Any
 
-from ci_local.git_ops import current_platform
-from ci_local.manifest import discover_manifest, load_fleet_toml
+from btrci.git_ops import current_platform
+from btrci.manifest import discover_manifest, load_fleet_toml
 from conftest import git
 
 
@@ -58,7 +58,7 @@ def test_legacy_full_lifecycle(git_repo_env: dict[str, Any], run_cli, tmp_path: 
     git(work, "commit", "-qm", "first", env=env)
     first = git(work, "rev-parse", "HEAD", env=env)
     tree = git(work, "rev-parse", "HEAD^{tree}", env=env)
-    passes_dir = work / ".git/ci-local/trees" / tree
+    passes_dir = work / ".git/btrci/trees" / tree
 
     # Dirty tree refusal
     (work / "extra").write_text("x", encoding="utf-8")
@@ -113,7 +113,7 @@ def test_legacy_full_lifecycle(git_repo_env: dict[str, Any], run_cli, tmp_path: 
 
     run_cli(work, ["push", "-q", "origin", "main"], extra_env=env, check=True)
     assert git(origin, "rev-parse", "refs/heads/main", env=env) == first
-    assert git(origin, "for-each-ref", "refs/ci-local", env=env) == ""
+    assert git(origin, "for-each-ref", "refs/btrci", env=env) == ""
     lines = posted.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 2
     assert any(
@@ -188,7 +188,7 @@ def test_loads_btrc_schema2_fleet_format(tmp_path: Path) -> None:
     fleet_path = tmp_path / "fleet.toml"
     fleet_path.write_text(
         """schema = 2
-repo = "schiffy91/btrc"
+repo = "btr-apps/btrc"
 
 [jobs.windows-x64-native]
 run = "python -m pytest tests/unit/python/test_windows_filesystem_handles.py"
@@ -206,8 +206,8 @@ resources = { cpus = 8, ram_gib = 16, timeout_min = 25 }
     )
     manifest = load_fleet_toml(fleet_path)
     assert manifest.schema == 2
-    assert manifest.repo == "schiffy91/btrc"
-    assert manifest.trusted_owner == "schiffy91"
+    assert manifest.repo == "btr-apps/btrc"
+    assert manifest.trusted_owner == "btr-apps"
     assert manifest.jobs["windows-x64-native"].vm_image == "windows11-x64-btrc"
     assert manifest.jobs["gpu-nvidia-cuda"].locks == ("gpu:nvidia",)
     assert (

@@ -7,8 +7,8 @@ import subprocess
 import time
 from typing import Any
 
-from ci_local.dedupe import ReceiptStore
-from ci_local.git_ops import GitRepo
+from btrci.dedupe import ReceiptStore
+from btrci.git_ops import GitRepo
 
 
 class GitHubError(RuntimeError):
@@ -38,7 +38,7 @@ def post_status(
     ]
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
-        raise GitHubError(f"ci-local: could not post {context}: {result.stderr.strip()}")
+        raise GitHubError(f"btrci: could not post {context}: {result.stderr.strip()}")
 
 
 def query_passed_statuses(
@@ -112,7 +112,7 @@ def publish_commit(
         updated["published"] = published
         store.update_tree_receipt(tree_hash, str(entry["job"]), updated)
         published_entries.append(updated)
-        print(f"ci-local: posted {entry['context']}", flush=True)
+        print(f"btrci: posted {entry['context']}", flush=True)
     return published_entries
 
 
@@ -151,7 +151,7 @@ def push_commit(
     preferred_remote: str | None,
     push_args: list[str],
 ) -> int:
-    """Push holding ref `refs/ci-local/<sha>`, publish all statuses, clean up, then `git push`."""
+    """Push holding ref `refs/btrci/<sha>`, publish all statuses, clean up, then `git push`."""
     commit = git_repo.head()
     tree_hash = git_repo.tree(commit)
     entries = store.list_for_commit(commit, tree_hash, include_notes=True)
@@ -161,7 +161,7 @@ def push_commit(
 
     if not entries:
         print(
-            f"ci-local: nothing is recorded for {commit[:12]}; pushing as it is",
+            f"btrci: nothing is recorded for {commit[:12]}; pushing as it is",
             flush=True,
         )
         final_args = list(push_args)
@@ -170,7 +170,7 @@ def push_commit(
         return subprocess.run(["git", "push", *final_args], cwd=str(git_repo.root)).returncode
 
     remote_name, repo_slug = git_repo.detect_github_remote(preferred=remote_hint)
-    held = f"refs/ci-local/{commit}"
+    held = f"refs/btrci/{commit}"
     git_repo.run("push", "--quiet", remote_name, f"{commit}:{held}")
     try:
         publish_commit(

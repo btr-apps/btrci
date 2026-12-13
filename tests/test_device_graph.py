@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from ci_local.devices import DeviceGraphError, load_devices_toml
-from ci_local.manifest import JobSpec
+from btrci.devices import DeviceGraphError, load_devices_toml
+from btrci.manifest import JobSpec
 
 SAMPLE_DEVICES_TOML = """schema = 1
 local_node = "mbp21"
@@ -44,12 +44,12 @@ extra_args = ["--init", "--security-opt", "seccomp=unconfined"]
 capabilities = { os = ["linux"], arch = ["x86_64"], isolation = ["sandbox"] }
 
 [nodes.win11-dev-x64]
-kind = "svm"
+kind = "btrvm"
 parent = "FRACTAL-NORTH"
 tier = "owned"
 cpus = 8
 ram_gib = 24
-vm_dir = "/var/lib/svm/win11-dev-x64"
+vm_dir = "/var/lib/btrvm/win11-dev-x64"
 vm_image = "windows11-x64-btrc"
 checkpoint = "win11-dev-ready"
 guest_shell = "pwsh"
@@ -103,7 +103,7 @@ direct = false
 wake = { wol_mac = "11:22:33:44:55:66" }
 
 [nodes.win11-dev-x64]
-kind = "svm"
+kind = "btrvm"
 parent = "FRACTAL-NORTH"
 vm_dir = "/vms/win11"
 guest_shell = "pwsh"
@@ -184,7 +184,7 @@ def test_invalid_devices_rejected(tmp_path: Path) -> None:
     bad = tmp_path / "bad.toml"
     bad.write_text(
         """[nodes.orphan_vm]
-kind = "svm"
+kind = "btrvm"
 vm_dir = "/vms/x"
 """,
         encoding="utf-8",

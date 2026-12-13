@@ -1,5 +1,5 @@
 {
-  description = "ci-local: device-graph local, remote, container, and VM CI orchestrator";
+  description = "btrci: device-graph local, remote, container, and VM CI orchestrator";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -10,7 +10,6 @@
       pySrc = pkgs: pkgs.lib.fileset.toSource {
         root = ./.;
         fileset = pkgs.lib.fileset.unions [
-          ./ci-local.py
           ./pyproject.toml
           ./src
           ./tests
@@ -18,8 +17,8 @@
       };
     in {
       packages = each (pkgs: rec {
-        ci-local = import ./package.nix { inherit pkgs; };
-        default = ci-local;
+        btrci = import ./package.nix { inherit pkgs; };
+        default = btrci;
       });
 
       devShells = each (pkgs: {
@@ -36,17 +35,17 @@
 
       # The tool against a repository of its own, plus unit/integration pytest and ruff checks.
       # A repository that uses the tool builds the same check against its table and workflow:
-      #   import "${inputs.ci-local}/tests/ci_local.nix" { inherit pkgs; table = ./.github/ci/local.json; workflow = ./.github/workflows/checks.yml; jobs = [ "lint" "checks" ]; }
+      #   import "${inputs.btrci}/tests/btrci.nix" { inherit pkgs; table = ./.github/ci/local.json; workflow = ./.github/workflows/checks.yml; jobs = [ "lint" "checks" ]; }
       checks = each (pkgs: {
-        ci-local = import ./tests/ci_local.nix { inherit pkgs; };
-        pytest = pkgs.runCommand "ci-local-pytest" {
+        btrci = import ./tests/btrci.nix { inherit pkgs; };
+        pytest = pkgs.runCommand "btrci-pytest" {
           nativeBuildInputs = [
             (pkgs.python3.withPackages (ps: [ ps.pytest ]))
             pkgs.git
           ];
         } ''
           export HOME=$TMPDIR/home
-          export CI_LOCAL_DEVICES=none
+          export BTRCI_DEVICES=none
           mkdir -p "$HOME"
           cp -r ${pySrc pkgs} "$TMPDIR/src"
           chmod -R u+w "$TMPDIR/src"
@@ -54,12 +53,12 @@
           pytest -q
           touch "$out"
         '';
-        ruff = pkgs.runCommand "ci-local-ruff" {
+        ruff = pkgs.runCommand "btrci-ruff" {
           nativeBuildInputs = [ pkgs.ruff ];
         } ''
           cd ${pySrc pkgs}
-          ruff check --no-cache src tests ci-local.py
-          ruff format --check --no-cache src tests ci-local.py
+          ruff check --no-cache src tests
+          ruff format --check --no-cache src tests
           touch "$out"
         '';
       });

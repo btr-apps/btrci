@@ -7,17 +7,17 @@ from pathlib import Path
 
 import pytest
 
-from ci_local.git_ops import GitError, GitRepo, current_platform, parse_github_repo
+from btrci.git_ops import GitError, GitRepo, current_platform, parse_github_repo
 from conftest import git, make_executable
 
 
 @pytest.mark.parametrize(
     ("url", "expected"),
     [
-        ("git@github.com:schiffy91/ci-local.git", "schiffy91/ci-local"),
-        ("git@github.com:schiffy91/ci-local", "schiffy91/ci-local"),
-        ("https://github.com/schiffy91/btrc.git", "schiffy91/btrc"),
-        ("https://github.com/schiffy91/btrc/", "schiffy91/btrc"),
+        ("git@github.com:btr-apps/btrci.git", "btr-apps/btrci"),
+        ("git@github.com:btr-apps/btrci", "btr-apps/btrci"),
+        ("https://github.com/btr-apps/btrc.git", "btr-apps/btrc"),
+        ("https://github.com/btr-apps/btrc/", "btr-apps/btrc"),
         ("ssh://git@github.com/owner/repo.git", "owner/repo"),
         ("git@gitlab.com:owner/repo.git", None),
         ("/Users/me/.cache/hub.git", None),
@@ -34,10 +34,10 @@ def test_auto_detect_prefers_github_remote_over_origin(
     repo.mkdir()
     git(repo, "init", "-q", env=isolated_env)
     git(repo, "remote", "add", "origin", "git@github.com:other/fork.git", env=isolated_env)
-    git(repo, "remote", "add", "github", "git@github.com:schiffy91/btrc.git", env=isolated_env)
+    git(repo, "remote", "add", "github", "git@github.com:btr-apps/btrc.git", env=isolated_env)
 
     gr = GitRepo(repo)
-    assert gr.detect_github_remote() == ("github", "schiffy91/btrc")
+    assert gr.detect_github_remote() == ("github", "btr-apps/btrc")
     assert gr.detect_github_remote(preferred="origin") == ("origin", "other/fork")
 
 
@@ -53,12 +53,12 @@ def test_auto_detect_prefers_github_url_when_origin_is_local_hub(
         "remote",
         "add",
         "upstream",
-        "https://github.com/schiffy91/ci-local.git",
+        "https://github.com/btr-apps/btrci.git",
         env=isolated_env,
     )
 
     gr = GitRepo(repo)
-    assert gr.detect_github_remote() == ("upstream", "schiffy91/ci-local")
+    assert gr.detect_github_remote() == ("upstream", "btr-apps/btrci")
 
 
 def test_detect_fails_cleanly_when_no_github_remote(
@@ -129,6 +129,6 @@ echo "$*" >> "{posted}"
     run_cli(work, ["push", "--remote", "github", "main"], extra_env=env, check=True)
 
     assert git(gh_bare, "rev-parse", "refs/heads/main", env=env) == sha
-    assert git(gh_bare, "for-each-ref", "refs/ci-local", env=env) == ""
+    assert git(gh_bare, "for-each-ref", "refs/btrci", env=env) == ""
     assert git(local_hub, "for-each-ref", env=env) == ""
     assert f"repos/schiffy91/custom/statuses/{sha}" in posted.read_text(encoding="utf-8")

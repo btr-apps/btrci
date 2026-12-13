@@ -1,13 +1,13 @@
 name: local passes
 
 # What the owner's machines already passed for this commit: the one pushed, or the head of a pull request.
-# `ci-local push` posts each pass as a commit status `local/<platform>/<job>` before the branch moves; this
+# `btrci push` posts each pass as a commit status `local/<platform>/<job>` before the branch moves; this
 # reads them and trusts only the ones the repository's owner posted. A caller skips a job whose status is in
 # `passed`:
 #
 #   jobs:
 #     local:
-#       uses: schiffy91/ci-local/.github/workflows/local-passes.yml@<commit>
+#       uses: btr-apps/btrci/.github/workflows/local-passes.yml@<commit>
 #       permissions:
 #         statuses: read
 #     checks:

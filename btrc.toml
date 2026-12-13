@@ -1,0 +1,21 @@
+manifest-version = 1
+
+# btrci is Python; this manifest only names its tasks for btrc-build.
+[package]
+name = "btrci"
+
+[task.test]
+description = "Run the pytest suite without real devices"
+cmd = ["sh", "-c", "BTRCI_DEVICES=none pytest -q"]
+
+[task.lint]
+description = "Run ruff lint and format checks"
+cmd = ["sh", "-c", "ruff check src tests && ruff format --check src tests"]
+
+[task.checks]
+description = "Build every flake check"
+cmd = [".github/ci/checks.sh"]
+
+[task.plan]
+description = "Print the btrci plan for HEAD"
+cmd = ["sh", "-c", "PYTHONPATH=src python3 -P -m btrci plan"]

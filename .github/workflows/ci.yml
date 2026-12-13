@@ -28,7 +28,7 @@ jobs:
       - run: pip install ruff
       - name: lint
         if: ${{ !contains(fromJSON(needs.local.outputs.passed), 'local/linux-x86_64/lint') }}
-        run: ruff check src tests ci-local.py
+        run: ruff check src tests
 
   pytest-linux-x64:
     needs: local

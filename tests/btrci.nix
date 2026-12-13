@@ -1,26 +1,25 @@
-# ci-local against a repository of its own and a stand-in for `gh` that writes down what it is asked to post,
+# btrci against a repository of its own and a stand-in for `gh` that writes down what it is asked to post,
 # then a job table against the workflow that reads it: by default this repository's, or a caller's own.
-{ pkgs, tool ? null, table ? ../ci/local.json, workflow ? ../.github/workflows/checks.yml, jobs ? [ "checks" ] }:
+{ pkgs, tool ? null, table ? ../.github/ci/local.json, workflow ? ../.github/workflows/checks.yml, jobs ? [ "checks" ] }:
 let
   src = pkgs.lib.fileset.toSource {
     root = ./..;
     fileset = pkgs.lib.fileset.unions [
-      ../ci-local.py
       ../src
     ];
   };
-  toolPath = if tool != null then tool else "${src}/ci-local.py";
+  toolPath = if tool != null then tool else "${src}/src/btrci/__main__.py";
 in
-pkgs.runCommand "ci-local" { nativeBuildInputs = [ pkgs.git pkgs.python3 ]; } ''
+pkgs.runCommand "btrci" { nativeBuildInputs = [ pkgs.git pkgs.python3 ]; } ''
   set -eu
-  export HOME=$TMPDIR/home FLAG=$TMPDIR/flag POSTED=$TMPDIR/posted ORIGIN=$TMPDIR/origin.git CI_LOCAL_DEVICES=none
+  export HOME=$TMPDIR/home FLAG=$TMPDIR/flag POSTED=$TMPDIR/posted ORIGIN=$TMPDIR/origin.git BTRCI_DEVICES=none
   mkdir -p "$HOME" $TMPDIR/bin
   tool() { python3 -P ${toolPath} "$@"; }
   fail() { echo "FAIL: $1" >&2; exit 1; }
   cat > $TMPDIR/bin/gh <<'GH'
   #!/bin/sh
   commit=$(echo "$4" | sed 's|.*/||')
-  git --git-dir "$ORIGIN" rev-parse -q --verify "refs/ci-local/$commit" > /dev/null && held=held || held=absent
+  git --git-dir "$ORIGIN" rev-parse -q --verify "refs/btrci/$commit" > /dev/null && held=held || held=absent
   git --git-dir "$ORIGIN" rev-parse -q --verify refs/heads/main > /dev/null && branch=$(git --git-dir "$ORIGIN" rev-parse refs/heads/main) || branch=none
   echo "$* | $held | $branch" >> "$POSTED"
   GH
@@ -48,7 +47,7 @@ pkgs.runCommand "ci-local" { nativeBuildInputs = [ pkgs.git pkgs.python3 ]; } ''
   JSON
   git add ci && git commit -qm first
   first=$(git rev-parse HEAD)
-  passes=.git/ci-local/trees/$(git rev-parse 'HEAD^{tree}')
+  passes=.git/btrci/trees/$(git rev-parse 'HEAD^{tree}')
 
   echo "A pass is for a commit: nothing is recorded on a tree with anything else in it"
   touch extra
@@ -89,7 +88,7 @@ pkgs.runCommand "ci-local" { nativeBuildInputs = [ pkgs.git pkgs.python3 ]; } ''
   test "$(wc -l < "$POSTED")" = 2 || fail "expected two statuses: $(cat "$POSTED")"
   grep -q "^api --method POST repos/owner/project/statuses/$first -f state=success -f context=local/$here/passes -f description=passed on .* | held | none$" "$POSTED" || fail "the pass was not posted as expected: $(cat "$POSTED")"
   grep -q "context=local/$here/turns " "$POSTED" || fail "the second pass was not posted"
-  test -z "$(git --git-dir "$ORIGIN" for-each-ref refs/ci-local)" || fail "the holding ref was left behind"
+  test -z "$(git --git-dir "$ORIGIN" for-each-ref refs/btrci)" || fail "the holding ref was left behind"
   tool status | grep -q "local/$here/passes .* published" || fail "the status does not say published"
 
   echo "A reworded commit has the same files, so it has the passes; they are posted on it when it is pushed"
@@ -130,7 +129,7 @@ pkgs.runCommand "ci-local" { nativeBuildInputs = [ pkgs.git pkgs.python3 ]; } ''
   } }
   JSON
   git add .github && git commit -qm primary
-  primary_passes=.git/ci-local/trees/$(git rev-parse 'HEAD^{tree}')
+  primary_passes=.git/btrci/trees/$(git rev-parse 'HEAD^{tree}')
   tool run primary
   test -s "$primary_passes/primary.json" || fail "primary .github/ci/local.json pass was not recorded"
   tool run fallback 2> $TMPDIR/primary-err && fail "unknown job succeeded on primary table"
@@ -144,7 +143,7 @@ pkgs.runCommand "ci-local" { nativeBuildInputs = [ pkgs.git pkgs.python3 ]; } ''
   } }
   JSON
   git add ci && git commit -qm both
-  both_passes=.git/ci-local/trees/$(git rev-parse 'HEAD^{tree}')
+  both_passes=.git/btrci/trees/$(git rev-parse 'HEAD^{tree}')
   tool run primary
   test -s "$both_passes/primary.json" || fail "primary job failed when both tables exist"
   tool run fallback 2> $TMPDIR/precedence-err && fail "fallback job ran despite .github/ci/local.json existing"
