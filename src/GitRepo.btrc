@@ -1,0 +1,394 @@
+//! Git repository operations, GitHub remote auto-detection, scoped tree globs, bundles, and notes.
+
+import Library.Core.Text.Glob;
+import Library.System.FileSystem;
+import Library.System.Platform;
+import Library.System.Process;
+
+/// A tracked file entry from `git ls-tree -r --full-tree`.
+class TreeEntry {
+	public string path;
+	public string mode;
+	public string blob;
+
+	public TreeEntry(string path, string mode, string blob) {
+		self.path = path;
+		self.mode = mode;
+		self.blob = blob;
+	}
+}
+
+/// Resolved GitHub remote name and `owner/repo` slug.
+class GitRemote {
+	public string name;
+	public string repoSlug;
+
+	public GitRemote(string name, string repoSlug) {
+		self.name = name;
+		self.repoSlug = repoSlug;
+	}
+}
+
+/// Operations against a local Git checkout.
+class GitRepo {
+	private string cwd;
+	private string cachedRoot;
+
+	public GitRepo(string cwd = "") {
+		self.cwd = cwd.isEmpty() ? Platform.currentDirectory() : cwd;
+		self.cachedRoot = "";
+	}
+
+	/// Default Git notes ref storing cross-device pass receipts.
+	class string notesRef() { return "refs/notes/btrci"; }
+
+	/// Extracts `owner/repo` from a GitHub SSH or HTTPS remote URL, or null otherwise.
+	class string? parseGitHubRepo(string rawUrl) {
+		string url = rawUrl.trim();
+		if (url.isEmpty()) { return null; }
+		int marker = url.indexOf("github.com");
+		if (marker < 0) { return null; }
+		int sepIdx = marker + 10;
+		if (sepIdx >= url.length) { return null; }
+		char sep = url[sepIdx];
+		if (sep != ':' && sep != '/') { return null; }
+
+		string rest = url.substring(sepIdx + 1, url.length);
+		while (rest.endsWith("/")) {
+			rest = rest.substring(0, rest.length - 1);
+		}
+		if (rest.endsWith(".git")) {
+			rest = rest.substring(0, rest.length - 4);
+		}
+		int slash = rest.indexOf("/");
+		if (slash <= 0 || slash + 1 >= rest.length) { return null; }
+		string owner = rest.substring(0, slash);
+		string repo = rest.substring(slash + 1, rest.length);
+		if (repo.contains("/") || owner.contains(" ") || repo.contains(" ")) { return null; }
+		return f"{owner}/{repo}";
+	}
+
+	/// Strips leading `./` prefixes from a relative path or pattern.
+	class string stripDotSlash(string raw) {
+		string out = raw;
+		while (out.startsWith("./")) {
+			out = out.substring(2, out.length);
+		}
+		return out;
+	}
+
+	/// Matches a POSIX relative path against a glob pattern supporting `**`.
+	class bool matchGlob(string path, string pattern) {
+		string normPath = GitRepo.stripDotSlash(path);
+		string normPat = GitRepo.stripDotSlash(pattern);
+		if (Glob.matches(normPat, normPath)) { return true; }
+		if (normPat.contains("/**/")) {
+			string collapsed = Strings.replace(normPat, "/**/", "/");
+			if (Glob.matches(collapsed, normPath)) { return true; }
+		}
+		if (normPat.startsWith("**/")) {
+			string suffix = normPat.substring(3, normPat.length);
+			if (Glob.matches(suffix, normPath)) { return true; }
+		}
+		return false;
+	}
+
+	/// Runs a `git` command inside this repository.
+	public ExecResult run(Vector<string> args, bool check = true, string stdinData = "") {
+		ExecResult res = Process.run("git", args, cwd=self.cwd, stdinData=stdinData, stdout=COMMAND_OUTPUT_COLLECT, stderr=COMMAND_OUTPUT_COLLECT, stdinMode=CHILD_STDIN_NULL);
+		if (check && !res.ok()) {
+			throw f"btrci: git {args.join(" ")}: {res.stderr().trim()}";
+		}
+		return res;
+	}
+
+	/// Runs a `git` command and returns trimmed stdout.
+	public string output(Vector<string> args, bool check = true) { return self.run(args, check).trimmed(); }
+
+	/// Top-level working tree directory of this repository.
+	public string root() {
+		if (self.cachedRoot.isEmpty()) {
+			self.cachedRoot = self.output(["rev-parse", "--show-toplevel"]);
+		}
+		return self.cachedRoot;
+	}
+
+	/// Absolute path to the shared `.git` common directory (safe for worktrees).
+	public string commonDir() { return self.output(["rev-parse", "--path-format=absolute", "--git-common-dir"]); }
+
+	/// Full 40-char commit SHA of `HEAD`.
+	public string head() { return self.output(["rev-parse", "HEAD"]); }
+
+	/// Full 40-char tree SHA of `commit`.
+	public string tree(string commit = "HEAD") { return self.output(["rev-parse", f"{commit}^{{tree}}"]); }
+
+	/// Trimmed `git status --porcelain` output.
+	public string statusPorcelain() { return self.run(["status", "--porcelain"]).trimmed(); }
+
+	/// Whether the working tree has no tracked or untracked changes.
+	public bool isClean() { return self.statusPorcelain().isEmpty(); }
+
+	/// Configured git remote names.
+	public Vector<string> remotes() {
+		Vector<string> out = [];
+		string raw = self.output(["remote"], false);
+		if (raw.isEmpty()) { return out; }
+		for line in Strings.split(raw, "\n") {
+			string trimmed = line.trim();
+			if (!trimmed.isEmpty()) { out.push(trimmed); }
+		}
+		return out;
+	}
+
+	/// Raw configured URL for `remote` before any `insteadOf` rewrites, or null.
+	public string? remoteUrl(string remote) {
+		ExecResult proc = self.run(["config", "--get", f"remote.{remote}.url"], false);
+		if (!proc.ok()) { return null; }
+		string url = proc.trimmed();
+		return url.isEmpty() ? null : url;
+	}
+
+	/// Tracking remote for the currently checked-out branch, or null when detached/untracked.
+	public string? currentBranchRemote() {
+		string branch = self.output(["symbolic-ref", "--short", "HEAD"], false);
+		if (branch.isEmpty()) { return null; }
+		ExecResult proc = self.run(["config", "--get", f"branch.{branch}.remote"], false);
+		if (!proc.ok()) { return null; }
+		string remote = proc.trimmed();
+		return remote.isEmpty() ? null : remote;
+	}
+
+	/// Resolves the GitHub remote name and `owner/repo` slug.
+	///
+	/// Precedence: explicit `--remote` -> `github` -> current branch remote ->
+	/// non-`origin` GitHub remote (alphabetical) -> `origin`.
+	public GitRemote detectGitHubRemote(string preferred = "") {
+		if (!preferred.isEmpty()) {
+			string? url = self.remoteUrl(preferred);
+			if (url == null) {
+				throw f"btrci: remote '{preferred}' is not configured";
+			}
+			string? slug = GitRepo.parseGitHubRepo(url);
+			if (slug == null) {
+				throw f"btrci: {preferred} is not a GitHub repository";
+			}
+			return GitRemote(preferred, slug);
+		}
+
+		Vector<string> configured = self.remotes();
+		if (configured.isEmpty()) {
+			throw "btrci: no git remotes are configured";
+		}
+
+		Map<string, string> matches = {};
+		Vector<string> matchNames = [];
+		for name in configured {
+			string? url = self.remoteUrl(name);
+			if (url != null) {
+				string? slug = GitRepo.parseGitHubRepo(url);
+				if (slug != null) {
+					matches.put(name, slug);
+					matchNames.push(name);
+				}
+			}
+		}
+
+		if (matches.contains("github")) {
+			return GitRemote("github", matches.get("github"));
+		}
+
+		string? branchRemote = self.currentBranchRemote();
+		if (branchRemote != null && matches.contains(branchRemote)) {
+			return GitRemote(branchRemote, matches.get(branchRemote));
+		}
+
+		Vector<string> nonOrigin = [];
+		for name in matchNames {
+			if (name != "origin") { nonOrigin.push(name); }
+		}
+		nonOrigin.sort();
+		if (!nonOrigin.isEmpty()) {
+			string chosen = nonOrigin.get(0);
+			return GitRemote(chosen, matches.get(chosen));
+		}
+
+		if (matches.contains("origin")) {
+			return GitRemote("origin", matches.get("origin"));
+		}
+
+		if (configured.contains("origin")) {
+			throw "btrci: origin is not a GitHub repository";
+		}
+		throw f"btrci: no GitHub remote found (checked: {configured.join(", ")}); pass --remote <name>";
+	}
+
+	/// Returns sorted `(path, mode, blob)` entries for every tracked file in `commit`.
+	public Vector<TreeEntry> trackedTreeEntries(string commit = "HEAD") {
+		ExecResult proc = self.run(["ls-tree", "-r", "--full-tree", commit]);
+		Map<string, TreeEntry> byPath = {};
+		Vector<string> paths = [];
+		for line in Strings.split(proc.stdout(), "\n") {
+			if (line.isEmpty()) { continue; }
+			int tab = line.indexOf("\t");
+			if (tab < 0) { continue; }
+			string meta = line.substring(0, tab);
+			string path = line.substring(tab + 1, line.length);
+			Vector<string> parts = Strings.split(meta, " ");
+			if (parts.length >= 3) {
+				byPath.put(path, TreeEntry(path, parts.get(0), parts.get(2)));
+				paths.push(path);
+			}
+		}
+		paths.sort();
+		Vector<TreeEntry> entries = [];
+		for path in paths {
+			entries.push(byPath.get(path));
+		}
+		return entries;
+	}
+
+	/// Returns sorted tracked entries matching any glob in `patterns` or listed in `alwaysInclude`.
+	public Vector<TreeEntry> scopedTreeEntries(Vector<string> patterns, string commit = "HEAD", Vector<string> alwaysInclude = []) {
+		Vector<TreeEntry> all = self.trackedTreeEntries(commit);
+		Vector<string> required = [];
+		for raw in alwaysInclude {
+			string cleaned = GitRepo.stripDotSlash(raw);
+			if (!cleaned.isEmpty() && !required.contains(cleaned)) {
+				required.push(cleaned);
+			}
+		}
+		Vector<TreeEntry> matched = [];
+		for entry in all {
+			bool included = required.contains(entry.path);
+			if (!included) {
+				for pat in patterns {
+					if (GitRepo.matchGlob(entry.path, pat)) {
+						included = true;
+						break;
+					}
+				}
+			}
+			if (included) { matched.push(entry); }
+		}
+		return matched;
+	}
+
+	/// Returns a map from tracked file path to blob SHA for `commit`.
+	public Map<string, string> trackedBlobMap(string commit = "HEAD") {
+		Map<string, string> out = {};
+		for entry in self.trackedTreeEntries(commit) {
+			out.put(entry.path, entry.blob);
+		}
+		return out;
+	}
+
+	/// Returns commit SHAs across all local refs that have `treeHash`.
+	public Vector<string> commitsWithTree(string treeHash) {
+		Vector<string> commits = [];
+		ExecResult proc = self.run(["log", "--all", "--format=%H %T"], false);
+		if (!proc.ok()) { return commits; }
+		for line in Strings.split(proc.stdout(), "\n") {
+			string trimmed = line.trim();
+			if (trimmed.isEmpty()) { continue; }
+			int sp = trimmed.indexOf(" ");
+			if (sp <= 0 || sp + 1 >= trimmed.length) { continue; }
+			string sha = trimmed.substring(0, sp);
+			string tree = trimmed.substring(sp + 1, trimmed.length).trim();
+			if (tree == treeHash && !commits.contains(sha)) {
+				commits.push(sha);
+			}
+		}
+		return commits;
+	}
+
+	/// Creates a self-contained git bundle containing `commit` at `destPath`.
+	public string createBundle(string commit, string destPath) {
+		string parent = PathTools.dirname(destPath);
+		if (!parent.isEmpty() && !FileSystem.isDir(parent)) {
+			FileSystem.mkdirp(parent, 0o755);
+		}
+		string refSpec = commit == self.head() ? "HEAD" : commit;
+		self.run(["bundle", "create", destPath, refSpec]);
+		return destPath;
+	}
+
+	/// Reads pass receipt JSON objects stored in `refs/notes/btrci` for `commit`.
+	public Vector<JSONValue> readNotes(string commit, string notesRef = "") {
+		string refName = notesRef.isEmpty() ? GitRepo.notesRef() : notesRef;
+		Vector<JSONValue> records = [];
+		ExecResult proc = self.run(["notes", f"--ref={refName}", "show", commit], false);
+		if (!proc.ok()) { return records; }
+		string raw = proc.trimmed();
+		if (raw.isEmpty()) { return records; }
+
+		JSONValue parsed = JSONValue.parse(raw);
+		if (!parsed.isError()) {
+			if (parsed.isObject() && parsed.has("receipts") && parsed.get("receipts").isArray()) {
+				JSONValue arr = parsed.get("receipts");
+				for (int i = 0; i < arr.length; i++) {
+					if (arr.at(i).isObject()) { records.push(arr.at(i)); }
+				}
+				return records;
+			}
+			if (parsed.isObject()) {
+				records.push(parsed);
+				return records;
+			}
+			if (parsed.isArray()) {
+				for (int i = 0; i < parsed.length; i++) {
+					if (parsed.at(i).isObject()) { records.push(parsed.at(i)); }
+				}
+				return records;
+			}
+			return records;
+		}
+
+		// Fallback: NDJSON lines
+		for line in Strings.split(raw, "\n") {
+			string trimmed = line.trim();
+			if (trimmed.isEmpty()) { continue; }
+			JSONValue item = JSONValue.parse(trimmed);
+			if (!item.isError() && item.isObject()) {
+				records.push(item);
+			}
+		}
+		return records;
+	}
+
+	/// Merges a pass receipt JSON object into `refs/notes/btrci` for `commit`.
+	public void upsertNote(string commit, JSONValue receipt, string notesRef = "") {
+		string refName = notesRef.isEmpty() ? GitRepo.notesRef() : notesRef;
+		Vector<JSONValue> existing = self.readNotes(commit, refName);
+		string newCtx = receipt.has("context") && receipt.get("context").isString() ? receipt.get("context").asString() : "";
+		string newHash = receipt.has("input_hash") && receipt.get("input_hash").isString() ? receipt.get("input_hash").asString() : "";
+
+		Vector<JSONValue> merged = [];
+		for item in existing {
+			string ctx = item.has("context") && item.get("context").isString() ? item.get("context").asString() : "";
+			string hash = item.has("input_hash") && item.get("input_hash").isString() ? item.get("input_hash").asString() : "";
+			if (ctx == newCtx && hash == newHash) { continue; }
+			merged.push(item);
+		}
+		merged.push(receipt);
+
+		JSONValue doc = JSONValue.makeObject();
+		doc.set("schema", JSONValue.makeInt(2));
+		JSONValue arr = JSONValue.makeArray();
+		for item in merged {
+			arr.push(item);
+		}
+		doc.set("receipts", arr);
+
+		string payload = doc.document(2);
+		self.run(["notes", f"--ref={refName}", "add", "-f", "-F", "-", commit], true, payload);
+	}
+
+	/// Fetches (and optionally pushes) `refs/notes/btrci` with `remote`.
+	public bool syncNotes(string remote, bool push = false, string notesRef = "") {
+		string refName = notesRef.isEmpty() ? GitRepo.notesRef() : notesRef;
+		ExecResult fetched = self.run(["fetch", "--quiet", remote, f"{refName}:{refName}"], false);
+		if (!push) { return fetched.ok(); }
+		ExecResult pushed = self.run(["push", "--quiet", remote, f"{refName}:{refName}"], false);
+		return pushed.ok();
+	}
+}

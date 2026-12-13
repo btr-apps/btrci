@@ -1,0 +1,771 @@
+//! Device graph topology, multi-hop containment/reachability, capability matching, and catalog parsing.
+
+import Library.Core.Data.TOML;
+import Library.System.FileSystem;
+import Library.System.Platform;
+
+import ./Manifest.btrc;
+import ./PlatformInfo.btrc;
+
+/// Wake-on-LAN, power hook, and initrd LUKS configuration for a remote host node.
+class WakeConfig {
+	public string wolMac;
+	public string broadcast;
+	public int wolPort;
+	public int sshPort;
+	public int initrdSshPort;
+	public string powerHook;
+	public string unlockSessionCmd;
+
+	public WakeConfig() {
+		self.wolMac = "";
+		self.broadcast = "255.255.255.255";
+		self.wolPort = 9;
+		self.sshPort = 22;
+		self.initrdSshPort = 0;
+		self.powerHook = "";
+		self.unlockSessionCmd = "sudo -n loginctl unlock-sessions";
+	}
+
+	/// Whether this host can be woken via WoL or a power hook.
+	public bool canWake() { return !self.wolMac.isEmpty() || !self.powerHook.isEmpty(); }
+}
+
+/// Parsed SSH endpoint from `ssh://[user@]host[:port]`.
+class SshEndpoint {
+	public string user;
+	public string host;
+	public int port;
+
+	public SshEndpoint(string user, string host, int port = 22) {
+		self.user = user;
+		self.host = host;
+		self.port = port > 0 ? port : 22;
+	}
+
+	/// SSH destination formatted as `user@host` or `host`.
+	public string target() { return self.user.isEmpty() ? self.host : f"{self.user}@{self.host}"; }
+
+	/// Parses `local` (returns null) or `ssh://[user@]host[:port]`.
+	class SshEndpoint? parse(string transport) {
+		string trimmed = transport.trim();
+		if (trimmed.isEmpty() || trimmed == "local") { return null; }
+		if (!trimmed.startsWith("ssh://")) {
+			throw f"unsupported transport '{transport}' (expected 'local' or 'ssh://user@host[:port]')";
+		}
+		string rest = trimmed.substring(6, trimmed.length);
+		int slash = rest.indexOf("/");
+		if (slash >= 0) {
+			rest = rest.substring(0, slash);
+		}
+		string user = "";
+		string hostPort = rest;
+		int at = rest.indexOf("@");
+		if (at >= 0) {
+			user = rest.substring(0, at);
+			hostPort = rest.substring(at + 1, rest.length);
+		}
+		string host = hostPort;
+		int port = 22;
+		int colon = hostPort.indexOf(":");
+		if (colon >= 0) {
+			host = hostPort.substring(0, colon);
+			string portRaw = hostPort.substring(colon + 1, hostPort.length);
+			if (portRaw.isEmpty()) {
+				throw f"invalid SSH transport URI: {transport}";
+			}
+			for ch in portRaw {
+				if (!Strings.isDigit(ch)) {
+					throw f"invalid SSH transport URI: {transport}";
+				}
+			}
+			port = Strings.toInt(portRaw);
+		}
+		if (host.isEmpty() || port <= 0 || port > 65535) {
+			throw f"invalid SSH transport URI: {transport}";
+		}
+		return SshEndpoint(user, host, port);
+	}
+}
+
+/// Physical host, Podman container, or ephemeral `btrvm` VM node in the device graph.
+class DeviceNode {
+	public string name;
+	public string kind;
+	public string transport;
+	public string parent;
+	public string tier;
+	public int cpus;
+	public int ramGiB;
+	public bool online;
+	public Vector<string> locks;
+	public Map<string, Vector<string>> capabilities;
+	public WakeConfig wake;
+	public string workRoot;
+	public Map<string, string> caches;
+	public bool direct;
+	public string image;
+	public string imageDigest;
+	public Vector<string> bindMounts;
+	public Vector<string> extraArgs;
+	public string containerShell;
+	public string vmDir;
+	public string vmImage;
+	public string checkpoint;
+	public string checkpointDigest;
+	public string guestShell;
+	public Vector<string> sharedCaches;
+
+	public DeviceNode(string name, string kind = "host") {
+		self.name = name;
+		self.kind = kind;
+		self.transport = "local";
+		self.parent = "";
+		self.tier = "owned";
+		self.cpus = 4;
+		self.ramGiB = 16;
+		self.online = true;
+		self.locks = [];
+		self.capabilities = {};
+		self.wake = WakeConfig();
+		self.workRoot = "~/.cache/btrci/work";
+		self.caches = {};
+		self.direct = true;
+		self.image = "";
+		self.imageDigest = "";
+		self.bindMounts = [];
+		self.extraArgs = [];
+		self.containerShell = "sh";
+		self.vmDir = "";
+		self.vmImage = "";
+		self.checkpoint = "";
+		self.checkpointDigest = "";
+		self.guestShell = "sh";
+		self.sharedCaches = [];
+	}
+
+	/// Whether this node is the local physical host.
+	public bool isLocalHost() { return self.kind == "host" && self.transport == "local"; }
+
+	/// Parsed SSH endpoint, or null for local/child nodes.
+	public SshEndpoint? ssh() { return SshEndpoint.parse(self.transport); }
+
+	/// Platform label `<os>-<arch>` derived from node capabilities.
+	public string platformLabel() {
+		Vector<string> oses = self.capabilities.contains("os") ? self.capabilities.get("os") : [];
+		Vector<string> arches = self.capabilities.contains("arch") ? self.capabilities.get("arch") : [];
+		if (!oses.isEmpty() && !arches.isEmpty()) {
+			return f"{oses.get(0)}-{arches.get(0)}";
+		}
+		if (!oses.isEmpty()) { return oses.get(0); }
+		return PlatformInfo.currentPlatform();
+	}
+
+	/// Whether this node satisfies `job`'s availability, CPU/RAM, VM image, and capability requirements.
+	public bool supports(JobSpec job, bool allowWakeable = true) {
+		if (!self.online && !(allowWakeable && self.wake.canWake())) { return false; }
+		int needCpus = job.resourceInt("cpus", 1);
+		int needRam = job.resourceInt("ram_gib", 1);
+		if (self.cpus > 0 && self.cpus < needCpus) { return false; }
+		if (self.ramGiB > 0 && self.ramGiB < needRam) { return false; }
+		if (!job.vmImage.isEmpty() && self.kind == "btrvm" && !self.vmImage.isEmpty() && self.vmImage != job.vmImage) {
+			return false;
+		}
+		for key, wanted in job.requires {
+			if (!self.capabilities.contains(key)) { return false; }
+			Vector<string> actual = self.capabilities.get(key);
+			if (!actual.contains(wanted)) { return false; }
+		}
+		return true;
+	}
+
+	/// Whether this node matches a `--target` selector (by node name, parent host, platform, OS, or kind).
+	public bool matchesTargetFilter(string selector, string parentHostName = "") {
+		string sel = selector.trim().toLower();
+		if (sel.isEmpty()) { return true; }
+		if (self.name.toLower() == sel) { return true; }
+		if (!parentHostName.isEmpty() && parentHostName.toLower() == sel) { return true; }
+		if (self.platformLabel().toLower() == sel) { return true; }
+		if (self.capabilities.contains("os")) {
+			for osVal in self.capabilities.get("os") {
+				if (osVal.toLower() == sel) { return true; }
+			}
+		}
+		if (sel == self.kind) { return true; }
+		return false;
+	}
+}
+
+/// Directed reachability or containment edge between two nodes.
+class GraphEdge {
+	public string source;
+	public string target;
+	public string via;
+
+	public GraphEdge(string source, string target, string via = "ssh") {
+		self.source = source;
+		self.target = target;
+		self.via = via;
+	}
+}
+
+/// Containment and reachability graph over physical hosts, Podman containers, and `btrvm` VMs.
+class DeviceGraph {
+	public Map<string, DeviceNode> nodes;
+	public Vector<string> nodeOrder;
+	public Vector<GraphEdge> edges;
+	public string localNode;
+	public bool configured;
+	public string sourcePath;
+	private Map<string, Vector<GraphEdge>> adjacency;
+
+	public DeviceGraph(Map<string, DeviceNode> nodes, Vector<string> nodeOrder, Vector<GraphEdge> edges, string localNode = "", bool configured = true, string sourcePath = "") {
+		self.nodes = nodes;
+		self.nodeOrder = nodeOrder;
+		self.edges = edges;
+		self.configured = configured;
+		self.sourcePath = sourcePath;
+		self.adjacency = {};
+		self.localNode = self.resolveLocalNode(localNode);
+		self.validate();
+		self.buildAdjacency();
+	}
+
+	class int costTierOrder(string tier) {
+		if (tier == "owned") { return 0; }
+		if (tier == "hetzner") { return 1; }
+		if (tier == "cloud-burst") { return 2; }
+		return 99;
+	}
+
+	private string resolveLocalNode(string explicitLocal) {
+		if (!explicitLocal.isEmpty()) {
+			if (!self.nodes.contains(explicitLocal)) {
+				throw f"local_node '{explicitLocal}' does not exist in [nodes]";
+			}
+			return explicitLocal;
+		}
+		string host = PlatformInfo.hostname();
+		if (self.nodes.contains(host)) { return host; }
+		for name in self.nodeOrder {
+			if (self.nodes.get(name).isLocalHost()) { return name; }
+		}
+		// Synthesize an implicit coordinator node when all configured nodes are remote.
+		var coord = DeviceGraphLoader.synthesizeLocalNode(host);
+		self.nodes.put(host, coord);
+		self.nodeOrder.push(host);
+		return host;
+	}
+
+	private void validate() {
+		for name in self.nodeOrder {
+			DeviceNode node = self.nodes.get(name);
+			if (node.kind != "host" && node.kind != "podman" && node.kind != "btrvm") {
+				throw f"node '{name}' has invalid kind '{node.kind}'";
+			}
+			if ((node.kind == "podman" || node.kind == "btrvm") && node.parent.isEmpty()) {
+				throw f"{node.kind} node '{name}' must specify 'parent'";
+			}
+			if (!node.parent.isEmpty() && !self.nodes.contains(node.parent)) {
+				throw f"node '{name}' references unknown parent '{node.parent}'";
+			}
+			if (node.kind == "host") {
+				SshEndpoint.parse(node.transport);
+			}
+			if (node.kind == "btrvm" && node.guestShell != "pwsh" && node.guestShell != "cmd" && node.guestShell != "sh") {
+				throw f"btrvm node '{name}' has invalid guest_shell '{node.guestShell}'";
+			}
+		}
+		for edge in self.edges {
+			if (!self.nodes.contains(edge.source)) {
+				throw f"edge source '{edge.source}' not found in [nodes]";
+			}
+			if (!self.nodes.contains(edge.target)) {
+				throw f"edge target '{edge.target}' not found in [nodes]";
+			}
+		}
+	}
+
+	private void buildAdjacency() {
+		for name in self.nodeOrder {
+			self.adjacency.put(name, []);
+		}
+		Vector<string> incomingExplicit = [];
+		for edge in self.edges {
+			self.adjacency.get(edge.source).push(edge);
+			if (!incomingExplicit.contains(edge.target)) {
+				incomingExplicit.push(edge.target);
+			}
+		}
+		for name in self.nodeOrder {
+			DeviceNode node = self.nodes.get(name);
+			if (!node.parent.isEmpty()) {
+				string via = (node.kind == "podman" || node.kind == "btrvm") ? node.kind : "ssh";
+				self.adjacency.get(node.parent).push(GraphEdge(node.parent, name, via));
+				if (!incomingExplicit.contains(name)) {
+					incomingExplicit.push(name);
+				}
+			}
+		}
+		// Direct SSH reachability from localNode to top-level SSH hosts without explicit jump parents.
+		for name in self.nodeOrder {
+			DeviceNode node = self.nodes.get(name);
+			if (name != self.localNode && node.kind == "host" && node.ssh() != null && node.direct && !incomingExplicit.contains(name)) {
+				self.adjacency.get(self.localNode).push(GraphEdge(self.localNode, name, "ssh"));
+			}
+		}
+	}
+
+	/// Returns the shortest containment/reachability path from `localNode` to `targetName`.
+	public Vector<DeviceNode> pathTo(string targetName) {
+		if (!self.nodes.contains(targetName)) {
+			throw f"unknown device node '{targetName}'";
+		}
+		if (targetName == self.localNode) {
+			return [self.nodes.get(self.localNode)];
+		}
+		Vector<Vector<string>> queue = [[self.localNode]];
+		Vector<string> visited = [self.localNode];
+		int headIdx = 0;
+		while (headIdx < queue.length) {
+			Vector<string> chain = queue.get(headIdx);
+			headIdx = headIdx + 1;
+			string tail = chain.get(chain.length - 1);
+			Vector<GraphEdge> outEdges = self.adjacency.get(tail);
+			for edge in outEdges {
+				string nxt = edge.target;
+				if (nxt == targetName) {
+					Vector<DeviceNode> result = [];
+					for step in chain {
+						result.push(self.nodes.get(step));
+					}
+					result.push(self.nodes.get(nxt));
+					return result;
+				}
+				if (!visited.contains(nxt)) {
+					visited.push(nxt);
+					Vector<string> nextChain = [];
+					for step in chain {
+						nextChain.push(step);
+					}
+					nextChain.push(nxt);
+					queue.push(nextChain);
+				}
+			}
+		}
+		return [];
+	}
+
+	/// Whether `targetName` is reachable from `localNode`.
+	public bool isReachable(string targetName) { return !self.pathTo(targetName).isEmpty(); }
+
+	/// Physical host owning `targetName` (or `targetName` itself if it is a host).
+	public DeviceNode hostFor(string targetName) {
+		DeviceNode node = self.nodes.get(targetName);
+		Vector<string> visited = [node.name];
+		while (node.kind != "host") {
+			if (node.parent.isEmpty() || visited.contains(node.parent)) {
+				throw f"node '{targetName}' does not resolve to a parent host";
+			}
+			visited.push(node.parent);
+			node = self.nodes.get(node.parent);
+		}
+		return node;
+	}
+
+	/// Ordered remote SSH host hops that may need waking to reach `targetName`.
+	public Vector<DeviceNode> wakeHops(string targetName) {
+		Vector<DeviceNode> chain = self.pathTo(targetName);
+		Vector<DeviceNode> hops = [];
+		for (int i = 1; i < chain.length; i++) {
+			DeviceNode hop = chain.get(i);
+			if (hop.kind == "host" && hop.ssh() != null && (!hop.online || hop.wake.canWake())) {
+				hops.push(hop);
+			}
+		}
+		return hops;
+	}
+
+	/// Ordered remote SSH hosts from local coordinator to `targetName`'s physical host.
+	public Vector<DeviceNode> sshHops(string targetName) {
+		Vector<DeviceNode> chain = self.pathTo(targetName);
+		Vector<DeviceNode> hops = [];
+		for (int i = 1; i < chain.length; i++) {
+			DeviceNode hop = chain.get(i);
+			if (hop.kind == "host" && hop.ssh() != null) {
+				hops.push(hop);
+			}
+		}
+		return hops;
+	}
+
+	/// Whether every remote hop leading to `node` is online or wakeable.
+	public bool canScheduleNode(DeviceNode node, bool allowWakeable = true) {
+		Vector<DeviceNode> chain = self.pathTo(node.name);
+		if (chain.isEmpty()) { return false; }
+		for (int i = 1; i < chain.length; i++) {
+			DeviceNode hop = chain.get(i);
+			if (hop.kind == "host" && !hop.online && !(allowWakeable && hop.wake.canWake())) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/// Selects the best reachable node matching `job`'s capabilities, targets, and trust tier.
+	public DeviceNode? selectNode(JobSpec job, string actor = "", string trustedOwner = "", Vector<string> trustedActors = [], Vector<string> targets = [], bool allowWakeable = true) {
+		Vector<string> allowedActors = [];
+		for a in trustedActors {
+			string cleaned = a.trim();
+			if (!cleaned.isEmpty() && !allowedActors.contains(cleaned)) {
+				allowedActors.push(cleaned);
+			}
+		}
+		if (!trustedOwner.isEmpty()) {
+			for part in Strings.split(trustedOwner, ",") {
+				string cleaned = part.trim();
+				if (!cleaned.isEmpty() && !allowedActors.contains(cleaned)) {
+					allowedActors.push(cleaned);
+				}
+			}
+		}
+
+		DeviceNode? best = null;
+		int bestTier = 999;
+		int bestOffline = 999;
+		int bestKindPref = 999;
+		int bestHops = 999;
+		int bestNegCpus = 999;
+		string bestName = "";
+
+		string isolation = job.requires.contains("isolation") ? job.requires.get("isolation") : "";
+
+		for name in self.nodeOrder {
+			DeviceNode node = self.nodes.get(name);
+			if (!allowedActors.isEmpty() && !actor.isEmpty() && !allowedActors.contains(actor) && node.tier == "owned") {
+				continue;
+			}
+			if (!self.canScheduleNode(node, allowWakeable)) { continue; }
+			DeviceNode parentHost = self.hostFor(node.name);
+			if (!targets.isEmpty()) {
+				bool matchedTarget = false;
+				for sel in targets {
+					if (node.matchesTargetFilter(sel, parentHost.name)) {
+						matchedTarget = true;
+						break;
+					}
+				}
+				if (!matchedTarget) { continue; }
+			}
+			if (!node.supports(job, allowWakeable)) { continue; }
+
+			Vector<DeviceNode> chain = self.pathTo(node.name);
+			int hops = chain.length > 1 ? chain.length - 1 : 0;
+			int offlineHops = 0;
+			for (int i = 1; i < chain.length; i++) {
+				DeviceNode hop = chain.get(i);
+				if (hop.kind == "host" && !hop.online) {
+					offlineHops = offlineHops + 1;
+				}
+			}
+			int kindPref = 0;
+			if ((isolation == "vm-ephemeral" || isolation == "vm-vfio") && node.kind == "btrvm") {
+				kindPref = -1;
+			} else if (isolation == "sandbox" && node.kind == "podman") {
+				kindPref = -1;
+			} else if (isolation == "bare-metal" && node.kind == "host") {
+				kindPref = -1;
+			}
+
+			int tierRank = DeviceGraph.costTierOrder(node.tier);
+			int negCpus = -node.cpus;
+
+			bool better = false;
+			if (best == null) {
+				better = true;
+			} else if (tierRank != bestTier) {
+				better = tierRank < bestTier;
+			} else if (offlineHops != bestOffline) {
+				better = offlineHops < bestOffline;
+			} else if (kindPref != bestKindPref) {
+				better = kindPref < bestKindPref;
+			} else if (hops != bestHops) {
+				better = hops < bestHops;
+			} else if (negCpus != bestNegCpus) {
+				better = negCpus < bestNegCpus;
+			} else {
+				better = Strings.compare(node.name, bestName) < 0;
+			}
+
+			if (better) {
+				best = node;
+				bestTier = tierRank;
+				bestOffline = offlineHops;
+				bestKindPref = kindPref;
+				bestHops = hops;
+				bestNegCpus = negCpus;
+				bestName = node.name;
+			}
+		}
+		return best;
+	}
+}
+
+/// Loads `devices.toml` (both `[nodes.*]` and NixOS `[hosts.*]` catalogs) or synthesizes the local host.
+class DeviceGraphLoader {
+	class DeviceNode synthesizeLocalNode(string hostname) {
+		string osName = PlatformInfo.currentOs();
+		string arch = PlatformInfo.currentArch();
+		var node = DeviceNode(hostname, "host");
+		node.transport = "local";
+		node.tier = "owned";
+		node.cpus = PlatformInfo.cpuCount();
+		node.ramGiB = PlatformInfo.ramGiB();
+		node.capabilities.put("os", [osName]);
+		Vector<string> arches = [arch];
+		string capArch = PlatformInfo.capabilityArch();
+		if (!arches.contains(capArch)) { arches.push(capArch); }
+		node.capabilities.put("arch", arches);
+		node.capabilities.put("isolation", ["bare-metal", "sandbox"]);
+		if (osName == "macos" && arch == "arm64") {
+			node.capabilities.put("gpu", ["apple-metal"]);
+		}
+		return node;
+	}
+
+	/// Single-node graph representing the current machine.
+	class DeviceGraph defaultLocal() {
+		string host = PlatformInfo.hostname();
+		Map<string, DeviceNode> nodes = {};
+		nodes.put(host, DeviceGraphLoader.synthesizeLocalNode(host));
+		return DeviceGraph(nodes, [host], [], host, false, "");
+	}
+
+	class Vector<string> readStringArray(TOMLTable table, string key) {
+		Vector<string> out = [];
+		TOMLArray? arr = table.optionalArray(key);
+		if (arr == null) { return out; }
+		for (int i = 0; i < arr.length; i++) {
+			out.push(arr.stringAt(i));
+		}
+		return out;
+	}
+
+	class Map<string, Vector<string>> parseCapabilities(TOMLTable rawCaps) {
+		Map<string, Vector<string>> caps = {};
+		for key in rawCaps.keys() {
+			TOMLValue? val = rawCaps.entry(key);
+			if (val == null) { continue; }
+			if (val.kind() == TOML_ARRAY) {
+				TOMLArray arr = val.asArray();
+				Vector<string> list = [];
+				for (int i = 0; i < arr.length; i++) {
+					list.push(arr.stringAt(i));
+				}
+				caps.put(key, list);
+			} else if (val.kind() == TOML_STRING) {
+				caps.put(key, [val.asString()]);
+			} else if (val.kind() == TOML_BOOLEAN) {
+				caps.put(key, [val.asBool() ? "true" : "false"]);
+			} else if (val.kind() == TOML_INTEGER) {
+				caps.put(key, [f"{val.asInt()}"]);
+			}
+		}
+		return caps;
+	}
+
+	class void parseNodesTable(TOMLTable rawNodes, string source, Map<string, DeviceNode> nodes, Vector<string> nodeOrder) {
+		for name in rawNodes.keys() {
+			TOMLValue? val = rawNodes.entry(name);
+			if (val == null || val.kind() != TOML_TABLE) {
+				throw f"btrci: {source}: node '{name}' must be a table";
+			}
+			TOMLTable entry = val.asTable();
+			var node = DeviceNode(name, entry.optionalString("kind", "host"));
+			node.transport = entry.optionalString("transport", "local");
+			node.parent = entry.optionalString("parent", "");
+			node.tier = entry.optionalString("tier", "owned");
+			node.cpus = entry.optionalInt("cpus", 4);
+			node.ramGiB = entry.optionalInt("ram_gib", 16);
+			node.online = entry.optionalBool("online", true);
+			node.locks = DeviceGraphLoader.readStringArray(entry, "locks");
+			node.workRoot = entry.optionalString("work_root", "~/.cache/btrci/work");
+			node.direct = entry.optionalBool("direct", true);
+			node.image = entry.optionalString("image", "");
+			node.imageDigest = entry.optionalString("image_digest", "");
+			node.bindMounts = DeviceGraphLoader.readStringArray(entry, "bind_mounts");
+			node.extraArgs = DeviceGraphLoader.readStringArray(entry, "extra_args");
+			node.containerShell = entry.optionalString("container_shell", "sh");
+			node.vmDir = entry.optionalString("vm_dir", "");
+			node.vmImage = entry.optionalString("vm_image", "");
+			node.checkpoint = entry.optionalString("checkpoint", "");
+			node.checkpointDigest = entry.optionalString("checkpoint_digest", "");
+			node.guestShell = entry.optionalString("guest_shell", "sh");
+			node.sharedCaches = DeviceGraphLoader.readStringArray(entry, "shared_caches");
+
+			TOMLTable? rawWake = entry.optionalTable("wake");
+			if (rawWake != null) {
+				string mac = rawWake.optionalString("wol_mac", "");
+				if (mac.isEmpty()) { mac = rawWake.optionalString("wolMac", ""); }
+				node.wake.wolMac = mac;
+				node.wake.broadcast = rawWake.optionalString("broadcast", "255.255.255.255");
+				node.wake.wolPort = rawWake.optionalInt("wol_port", 9);
+				node.wake.sshPort = rawWake.optionalInt("ssh_port", 22);
+				int initrd = rawWake.optionalInt("initrd_ssh_port", 0);
+				if (initrd <= 0) { initrd = rawWake.optionalInt("initrdSshPort", 0); }
+				node.wake.initrdSshPort = initrd > 0 ? initrd : 0;
+				string hook = rawWake.optionalString("power_hook", "");
+				if (hook.isEmpty()) { hook = rawWake.optionalString("powerHook", ""); }
+				node.wake.powerHook = hook;
+				node.wake.unlockSessionCmd = rawWake.optionalString("unlock_session_cmd", "sudo -n loginctl unlock-sessions");
+			}
+
+			TOMLTable? rawCaps = entry.optionalTable("capabilities");
+			if (rawCaps != null) {
+				node.capabilities = DeviceGraphLoader.parseCapabilities(rawCaps);
+			}
+
+			TOMLTable? rawCaches = entry.optionalTable("caches");
+			if (rawCaches != null) {
+				for ck in rawCaches.keys() {
+					TOMLValue? cv = rawCaches.entry(ck);
+					if (cv != null && cv.kind() == TOML_STRING) {
+						node.caches.put(ck, cv.asString());
+					}
+				}
+			}
+
+			nodes.put(name, node);
+			nodeOrder.push(name);
+		}
+	}
+
+	class void parseHostsCatalog(TOMLTable rawHosts, string localHost, string source, Map<string, DeviceNode> nodes, Vector<string> nodeOrder) {
+		string currentHost = PlatformInfo.hostname();
+		for name in rawHosts.keys() {
+			TOMLValue? val = rawHosts.entry(name);
+			if (val == null || val.kind() != TOML_TABLE) {
+				throw f"btrci: {source}: host '{name}' must be a table";
+			}
+			TOMLTable entry = val.asTable();
+			bool enabled = entry.optionalBool("enabled", true);
+			bool isLocal = name == localHost || name == currentHost;
+
+			var node = DeviceNode(name, "host");
+			if (isLocal) {
+				node.transport = "local";
+			} else {
+				string sshHost = entry.optionalString("ssh_host", "");
+				if (sshHost.isEmpty()) { sshHost = entry.optionalString("lan_ip", ""); }
+				if (sshHost.isEmpty()) { sshHost = name; }
+				string sshUser = entry.optionalString("ssh_user", "");
+				int sshPort = entry.optionalInt("ssh_port", 22);
+				string userPart = sshUser.isEmpty() ? "" : f"{sshUser}@";
+				string portPart = sshPort != 22 ? f":{sshPort}" : "";
+				node.transport = f"ssh://{userPart}{sshHost}{portPart}";
+			}
+			node.tier = entry.optionalString("tier", "owned");
+			node.cpus = entry.optionalInt("cpus", 4);
+			node.ramGiB = entry.optionalInt("ram_gib", 16);
+			node.online = enabled;
+			node.locks = DeviceGraphLoader.readStringArray(entry, "locks");
+
+			if (enabled) {
+				TOMLTable? rawWake = entry.optionalTable("wake");
+				int initrd = entry.optionalInt("initrd_ssh_port", 0);
+				if (rawWake != null) {
+					node.wake.wolMac = rawWake.optionalString("wol_mac", "");
+					string bcast = rawWake.optionalString("wol_broadcast", "");
+					if (bcast.isEmpty()) { bcast = rawWake.optionalString("broadcast", ""); }
+					node.wake.broadcast = bcast.isEmpty() ? "255.255.255.255" : bcast;
+					node.wake.wolPort = rawWake.optionalInt("wol_port", 9);
+					if (initrd <= 0) { initrd = rawWake.optionalInt("initrd_ssh_port", 0); }
+					Vector<string> hookCmd = DeviceGraphLoader.readStringArray(rawWake, "power_hook_command");
+					if (!hookCmd.isEmpty()) {
+						node.wake.powerHook = hookCmd.join(" ");
+					} else {
+						node.wake.powerHook = rawWake.optionalString("power_hook", "");
+					}
+				}
+				node.wake.sshPort = entry.optionalInt("ssh_port", 22);
+				node.wake.initrdSshPort = initrd > 0 ? initrd : 0;
+			}
+
+			TOMLTable? rawCaps = entry.optionalTable("capabilities");
+			if (rawCaps != null) {
+				node.capabilities = DeviceGraphLoader.parseCapabilities(rawCaps);
+			}
+
+			nodes.put(name, node);
+			nodeOrder.push(name);
+		}
+	}
+
+	/// Loads a `devices.toml` file (supporting `[nodes.*]` and NixOS `[hosts.*]` schemas).
+	class DeviceGraph loadToml(string path) {
+		if (!FileSystem.isFile(path)) {
+			throw f"btrci: could not read devices file {path}: file does not exist";
+		}
+		TOMLTable root = TOMLDocument.parse(FileSystem.readText(path), path);
+		Map<string, DeviceNode> nodes = {};
+		Vector<string> nodeOrder = [];
+		string localNode = "";
+		TOMLTable? rawNodes = root.optionalTable("nodes");
+		TOMLTable? rawHosts = root.optionalTable("hosts");
+		if (rawNodes != null && !rawNodes.keys().isEmpty()) {
+			DeviceGraphLoader.parseNodesTable(rawNodes, path, nodes, nodeOrder);
+			localNode = root.optionalString("local_node", "");
+		} else if (rawHosts != null && !rawHosts.keys().isEmpty()) {
+			localNode = root.optionalString("local_node", "");
+			if (localNode.isEmpty()) { localNode = root.optionalString("local_host", ""); }
+			DeviceGraphLoader.parseHostsCatalog(rawHosts, localNode, path, nodes, nodeOrder);
+		} else {
+			throw f"btrci: {path}: expected non-empty [nodes] table";
+		}
+
+		Vector<GraphEdge> edges = [];
+		TOMLArray? rawEdges = root.optionalArray("edges");
+		if (rawEdges != null) {
+			for (int i = 0; i < rawEdges.length; i++) {
+				TOMLTable edgeTable = rawEdges.tableAt(i);
+				edges.push(GraphEdge(edgeTable.requireString("from"), edgeTable.requireString("to"), edgeTable.optionalString("via", "ssh")));
+			}
+		}
+
+		return DeviceGraph(nodes, nodeOrder, edges, localNode, true, path);
+	}
+
+	/// Discovers device topology from `--devices`, `$BTRCI_DEVICES`, `~/.config/btrci/devices.toml`, or `/etc/btrci/devices.toml`.
+	class DeviceGraph discover(string explicitPath = "") {
+		if (!explicitPath.isEmpty()) {
+			if (explicitPath.toLower() == "none") { return DeviceGraphLoader.defaultLocal(); }
+			if (!FileSystem.isFile(explicitPath)) {
+				throw f"btrci: devices file {explicitPath} does not exist";
+			}
+			return DeviceGraphLoader.loadToml(explicitPath);
+		}
+
+		string envPath = Environment.get("BTRCI_DEVICES", "").trim();
+		if (!envPath.isEmpty()) {
+			if (envPath.toLower() == "none") { return DeviceGraphLoader.defaultLocal(); }
+			string candidate = PlatformInfo.expandUser(envPath);
+			if (!FileSystem.isFile(candidate)) {
+				throw f"btrci: BTRCI_DEVICES={candidate} does not exist";
+			}
+			return DeviceGraphLoader.loadToml(candidate);
+		}
+
+		string home = PlatformInfo.homeDir();
+		if (!home.isEmpty()) {
+			string userCfg = PathTools.join(PathTools.join(PathTools.join(home, ".config"), "btrci"), "devices.toml");
+			if (FileSystem.isFile(userCfg)) {
+				return DeviceGraphLoader.loadToml(userCfg);
+			}
+		}
+		string etcCfg = "/etc/btrci/devices.toml";
+		if (FileSystem.isFile(etcCfg)) {
+			return DeviceGraphLoader.loadToml(etcCfg);
+		}
+		return DeviceGraphLoader.defaultLocal();
+	}
+}

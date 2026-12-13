@@ -1,0 +1,119 @@
+//! Unit tests for `CacheResolver` selection parsing, mounts, shares, and invalidation keys.
+
+import Library.Testing;
+
+import btrci.CacheResolver;
+import btrci.DeviceGraph;
+import btrci.Manifest;
+
+Manifest sampleManifest(string path) {
+	var manifest = Manifest(2, path, "btr-apps/demo", "schiffy91");
+
+	var nixStore = CacheSpec("nix-store");
+	nixStore.scope = "shared-ro";
+	nixStore.path = "/nix/store";
+	nixStore.url = "http://FRACTAL-NORTH.local:8080";
+	nixStore.mount = "/nix/store";
+	nixStore.env = "NIX_EXTRA_SUBSTITUTERS";
+	nixStore.key = "flake.lock";
+	manifest.caches.put("nix-store", nixStore);
+	manifest.cacheOrder.push("nix-store");
+
+	var btrcc = CacheSpec("btrcc");
+	btrcc.scope = "shared-rw";
+	btrcc.path = "/srv/cache/btrcc";
+	btrcc.mount = "/cache/btrcc";
+	btrcc.env = "BTRC_TEST_COMPILER_CACHE";
+	btrcc.key = "v1";
+	manifest.caches.put("btrcc", btrcc);
+	manifest.cacheOrder.push("btrcc");
+
+	var zig = CacheSpec("zig");
+	zig.scope = "ephemeral-overlay";
+	zig.path = "/srv/cache/zig";
+	zig.mount = "/cache/zig";
+	zig.env = "ZIG_GLOBAL_CACHE_DIR";
+	manifest.caches.put("zig", zig);
+	manifest.cacheOrder.push("zig");
+
+	var build = JobSpec("build", "btrc-build build");
+	manifest.jobs.put("build", build);
+	manifest.jobOrder.push("build");
+	return manifest;
+}
+
+void testParseCacheSelectionVariants() {
+	Expect.strEq(CacheResolver.parseSelection().label(), "default", "empty is default");
+	Expect.strEq(CacheResolver.parseSelection(["default"]).label(), "default", "explicit default");
+	Expect.strEq(CacheResolver.parseSelection(["none"]).label(), "none", "explicit none");
+	Expect.strEq(CacheResolver.parseSelection([], true).label(), "none", "noCache flag");
+
+	CacheSelection sel = CacheResolver.parseSelection(["btrcc,nix-store", "zig"]);
+	Expect.strEq(sel.mode, "selected", "selected mode");
+	Expect.strEq(sel.label(), "selected:btrcc,nix-store,zig", "sorted label");
+
+	bool threw = false;
+	try {
+		CacheResolver.parseSelection(["btrcc"], true);
+	} catch (string _) {
+		threw = true;
+	}
+	Expect.isTrue(threw, "noCache combined with cache name throws");
+}
+
+void testMountsSharesAndColdUnset() {
+	var dir = TestDir("btrci-cache-");
+	Manifest manifest = sampleManifest(dir.join("fleet.toml"));
+	JobSpec job = manifest.jobs.get("build");
+
+	var host = DeviceNode("FRACTAL-NORTH", "host");
+	host.transport = "ssh://agent@192.168.50.67";
+	host.caches.put("btrcc", "/fast/nvme/btrcc");
+
+	var podman = DeviceNode("podman-x64", "podman");
+	podman.parent = "FRACTAL-NORTH";
+	podman.image = "dev:latest";
+
+	var btrvm = DeviceNode("win11-x64", "btrvm");
+	btrvm.parent = "FRACTAL-NORTH";
+	btrvm.vmDir = "/vms/win11";
+	btrvm.guestShell = "pwsh";
+	btrvm.sharedCaches = ["btrcc", "zig"];
+
+	Map<string, string> treeMap = {};
+	treeMap.put("flake.lock", "abc123");
+
+	CacheAttachments podAtt = CacheResolver.resolve(manifest, job, host, podman, CacheResolver.parseSelection(), treeMap);
+	Expect.strEq(podAtt.cacheMode, "default", "podman default mode");
+	Expect.isTrue(podAtt.podmanMounts.contains("/fast/nvme/btrcc:/cache/btrcc:rw"), "host override rw mount");
+	Expect.isTrue(podAtt.podmanMounts.contains("/nix/store:/nix/store:ro"), "shared-ro mount");
+	Expect.isTrue(podAtt.podmanMounts.contains("/srv/cache/zig:/cache/zig:O"), "ephemeral overlay mount");
+	Expect.strEq(podAtt.env.get("BTRC_TEST_COMPILER_CACHE"), "/cache/btrcc", "container cache env");
+	Expect.strEq(podAtt.env.get("NIX_EXTRA_SUBSTITUTERS"), "http://FRACTAL-NORTH.local:8080", "url cache env");
+
+	bool foundNixKey = false;
+	for c in podAtt.caches {
+		if (c.spec.name == "nix-store") {
+			Expect.strEq(c.resolvedKey, "blob:abc123", "blob key resolved");
+			foundNixKey = true;
+		}
+	}
+	Expect.isTrue(foundNixKey, "nix-store cache resolved");
+
+	CacheAttachments subAtt = CacheResolver.resolve(manifest, job, host, podman, CacheResolver.parseSelection(["btrcc"]), treeMap);
+	Expect.strEq(subAtt.cacheMode, "selected:btrcc", "selected cache mode");
+	Expect.intEq((long long)subAtt.podmanMounts.length, 1LL, "only selected mount");
+	Expect.isTrue(subAtt.unsetEnv.contains("ZIG_GLOBAL_CACHE_DIR"), "unselected zig env unset");
+	Expect.isTrue(subAtt.unsetEnv.contains("NIX_EXTRA_SUBSTITUTERS"), "unselected nix env unset");
+
+	CacheAttachments vmAtt = CacheResolver.resolve(manifest, job, host, btrvm, CacheResolver.parseSelection(), treeMap);
+	Expect.isTrue(vmAtt.btrvmShares.contains("btrcc:/fast/nvme/btrcc:rw"), "btrvm rw share");
+	Expect.isTrue(vmAtt.btrvmShares.contains("zig:/srv/cache/zig:overlay"), "btrvm overlay share");
+
+	CacheAttachments cold = CacheResolver.resolve(manifest, job, host, podman, CacheResolver.parseSelection([], true), treeMap);
+	Expect.strEq(cold.cacheMode, "none", "cold mode");
+	Expect.intEq((long long)cold.podmanMounts.length, 0LL, "no podman mounts in cold mode");
+	Expect.intEq((long long)cold.unsetEnv.length, 3LL, "all 3 cache env vars unset");
+}
+
+int main() { return TestSuite("CacheResolver").add("parse cache selection variants", testParseCacheSelectionVariants).add("mounts shares and cold unset", testMountsSharesAndColdUnset).run(); }

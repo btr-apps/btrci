@@ -1,0 +1,115 @@
+//! Unit tests for `DeviceGraph` topology, multi-hop paths, capabilities, trust tiers, and NixOS `[hosts.*]` catalog.
+
+import Library.Testing;
+
+import btrci.DeviceGraph;
+import btrci.Manifest;
+
+string sampleDevicesToml() { return "schema = 1\n" + "local_node = \"mbp21\"\n\n" + "[nodes.mbp21]\n" + "kind = \"host\"\n" + "transport = \"local\"\n" + "tier = \"owned\"\n" + "cpus = 10\n" + "ram_gib = 64\n" + "locks = [\"gui:cocoa\"]\n" + "capabilities = { os = [\"macos\"], arch = [\"arm64\"], gpu = [\"apple-metal\"], isolation = [\"bare-metal\", \"sandbox\"] }\n\n" + "[nodes.FRACTAL-NORTH]\n" + "kind = \"host\"\n" + "transport = \"ssh://agent@192.168.50.67\"\n" + "tier = \"owned\"\n" + "cpus = 16\n" + "ram_gib = 62\n" + "online = false\n" + "locks = [\"gpu:nvidia\", \"display:wayland\"]\n" + "capabilities = { os = [\"linux\"], arch = [\"x86_64\"], gpu = [\"nvidia-cuda\"], display = [\"wayland\"], isolation = [\"bare-metal\", \"sandbox\"] }\n" + "wake = { wol_mac = \"aa:bb:cc:dd:ee:ff\", broadcast = \"192.168.50.255\", initrd_ssh_port = 2222 }\n\n" + "[nodes.podman-linux-x64]\n" + "kind = \"podman\"\n" + "parent = \"FRACTAL-NORTH\"\n" + "tier = \"owned\"\n" + "cpus = 16\n" + "ram_gib = 48\n" + "image = \"btrc-devcontainer:latest\"\n" + "capabilities = { os = [\"linux\"], arch = [\"x86_64\"], isolation = [\"sandbox\"] }\n\n" + "[nodes.win11-dev-x64]\n" + "kind = \"btrvm\"\n" + "parent = \"FRACTAL-NORTH\"\n" + "tier = \"owned\"\n" + "cpus = 8\n" + "ram_gib = 24\n" + "vm_dir = \"/var/lib/btrvm/win11-dev-x64\"\n" + "vm_image = \"windows11-x64-btrc\"\n" + "checkpoint = \"win11-dev-ready\"\n" + "guest_shell = \"pwsh\"\n" + "shared_caches = [\"btrcc\", \"zig\"]\n" + "capabilities = { os = [\"windows\"], arch = [\"x86_64\"], isolation = [\"vm-ephemeral\"] }\n\n" + "[nodes.hetzner-cax31]\n" + "kind = \"host\"\n" + "transport = \"ssh://ci@10.0.0.5\"\n" + "tier = \"hetzner\"\n" + "cpus = 8\n" + "ram_gib = 16\n" + "capabilities = { os = [\"linux\"], arch = [\"arm64\"], isolation = [\"sandbox\", \"bare-metal\"] }\n"; }
+
+void testMultihopContainmentAndWakeHops() {
+	var dir = TestDir("btrci-graph-");
+	string path = dir.writeFile("devices.toml", sampleDevicesToml());
+	DeviceGraph graph = DeviceGraphLoader.loadToml(path);
+
+	Expect.strEq(graph.localNode, "mbp21", "local node");
+	Vector<DeviceNode> route = graph.pathTo("win11-dev-x64");
+	Expect.intEq((long long)route.length, 3LL, "3-node path");
+	Expect.strEq(route.get(0).name, "mbp21", "hop 0");
+	Expect.strEq(route.get(1).name, "FRACTAL-NORTH", "hop 1");
+	Expect.strEq(route.get(2).name, "win11-dev-x64", "hop 2");
+
+	Vector<DeviceNode> wakes = graph.wakeHops("win11-dev-x64");
+	Expect.intEq((long long)wakes.length, 1LL, "1 wake hop");
+	Expect.strEq(wakes.get(0).name, "FRACTAL-NORTH", "wake FRACTAL-NORTH");
+	Expect.strEq(graph.hostFor("win11-dev-x64").name, "FRACTAL-NORTH", "hostFor btrvm");
+	Expect.strEq(graph.hostFor("podman-linux-x64").name, "FRACTAL-NORTH", "hostFor podman");
+}
+
+void testThreeHopSshJumpChain() {
+	var dir = TestDir("btrci-jump-");
+	string path = dir.writeFile("devices.toml", "local_node = \"mbp21\"\n\n" + "[nodes.mbp21]\nkind = \"host\"\ntransport = \"local\"\n\n" + "[nodes.bastion]\nkind = \"host\"\ntransport = \"ssh://ops@bastion.lan\"\nwake = { power_hook = \"true\" }\n\n" + "[nodes.FRACTAL-NORTH]\nkind = \"host\"\ntransport = \"ssh://agent@192.168.50.67\"\ndirect = false\nwake = { wol_mac = \"11:22:33:44:55:66\" }\n\n" + "[nodes.win11]\nkind = \"btrvm\"\nparent = \"FRACTAL-NORTH\"\nvm_dir = \"/vms/win11\"\nguest_shell = \"pwsh\"\n" + "capabilities = { os = [\"windows\"], arch = [\"x86_64\"], isolation = [\"vm-ephemeral\"] }\n\n" + "[[edges]]\nfrom = \"mbp21\"\nto = \"bastion\"\nvia = \"ssh\"\n\n" + "[[edges]]\nfrom = \"bastion\"\nto = \"FRACTAL-NORTH\"\nvia = \"ssh\"\n");
+	DeviceGraph graph = DeviceGraphLoader.loadToml(path);
+	Vector<DeviceNode> route = graph.pathTo("win11");
+	Expect.intEq((long long)route.length, 4LL, "4-node jump chain");
+	Expect.strEq(route.get(1).name, "bastion", "jump 1");
+	Expect.strEq(route.get(2).name, "FRACTAL-NORTH", "jump 2");
+
+	Vector<DeviceNode> ssh = graph.sshHops("win11");
+	Expect.intEq((long long)ssh.length, 2LL, "2 SSH hops");
+	Expect.strEq(ssh.get(0).name, "bastion", "ssh hop 0");
+	Expect.strEq(ssh.get(1).name, "FRACTAL-NORTH", "ssh hop 1");
+}
+
+void testCapabilityMatchingTrustTiersAndTargets() {
+	var dir = TestDir("btrci-match-");
+	string path = dir.writeFile("devices.toml", sampleDevicesToml());
+	DeviceGraph graph = DeviceGraphLoader.loadToml(path);
+
+	var winJob = JobSpec("win-native", "pytest");
+	winJob.requires.put("os", "windows");
+	winJob.requires.put("arch", "x86_64");
+	winJob.requires.put("isolation", "vm-ephemeral");
+	winJob.vmImage = "windows11-x64-btrc";
+	winJob.resources.put("cpus", 8);
+	winJob.resources.put("ram_gib", 16);
+
+	var linuxSandbox = JobSpec("unit-x64", "btrc-build test");
+	linuxSandbox.requires.put("os", "linux");
+	linuxSandbox.requires.put("arch", "x86_64");
+	linuxSandbox.requires.put("isolation", "sandbox");
+	linuxSandbox.resources.put("cpus", 8);
+	linuxSandbox.resources.put("ram_gib", 16);
+
+	var armJob = JobSpec("arm64", "btrc-build test");
+	armJob.requires.put("os", "linux");
+	armJob.requires.put("arch", "arm64");
+	armJob.requires.put("isolation", "sandbox");
+	armJob.resources.put("cpus", 4);
+	armJob.resources.put("ram_gib", 8);
+
+	DeviceNode? selWin = graph.selectNode(winJob);
+	if (selWin == null) { Expect.fail("winJob should match"); return; }
+	Expect.strEq(selWin.name, "win11-dev-x64", "selects btrvm node");
+
+	DeviceNode? selPod = graph.selectNode(linuxSandbox);
+	if (selPod == null) { Expect.fail("linuxSandbox should match"); return; }
+	Expect.strEq(selPod.name, "podman-linux-x64", "sandbox prefers podman");
+
+	DeviceNode? selArm = graph.selectNode(armJob);
+	if (selArm == null) { Expect.fail("armJob should match"); return; }
+	Expect.strEq(selArm.name, "hetzner-cax31", "selects hetzner arm64");
+
+	Expect.isTrue(graph.selectNode(winJob, "stranger", "schiffy91") == null, "untrusted blocked from owned");
+	DeviceNode? strangerArm = graph.selectNode(armJob, "stranger", "schiffy91");
+	if (strangerArm == null) { Expect.fail("stranger allowed on hetzner"); return; }
+	Expect.strEq(strangerArm.name, "hetzner-cax31", "hetzner allowed for untrusted");
+
+	DeviceNode? orgOwnerWin = graph.selectNode(winJob, "schiffy91", "btr-apps", ["btr-apps", "schiffy91"]);
+	if (orgOwnerWin == null) { Expect.fail("schiffy91 allowed on org owned nodes"); return; }
+	Expect.strEq(orgOwnerWin.name, "win11-dev-x64", "org owner matches owned btrvm");
+
+	DeviceNode? byParent = graph.selectNode(winJob, "", "", [], ["FRACTAL-NORTH"]);
+	if (byParent == null) { Expect.fail("target by parent host matches"); return; }
+	Expect.strEq(byParent.name, "win11-dev-x64", "parent target filter");
+	Expect.isTrue(graph.selectNode(winJob, "", "", [], ["mbp21"]) == null, "wrong target rejected");
+}
+
+void testNixosHostsCatalogSchema() {
+	var dir = TestDir("btrci-hosts-");
+	string path = dir.writeFile("devices.toml", "schema = 1\nlocal_host = \"mbp21\"\n\n" + "[hosts.mbp21]\ncpus = 10\nenabled = true\nram_gib = 64\nssh_host = \"mbp21.local\"\nssh_port = 22\nssh_user = \"tester\"\ntier = \"owned\"\n" + "[hosts.mbp21.capabilities]\narch = [\"arm64\"]\nisolation = [\"sandbox\", \"bare-metal\"]\nos = [\"macos\"]\n\n" + "[hosts.FRACTAL-NORTH]\ncpus = 16\nenabled = true\ninitrd_ssh_port = 2222\nlan_ip = \"192.168.50.67\"\nlocks = [\"gpu:nvidia\"]\nram_gib = 62\nssh_host = \"FRACTAL-NORTH.local\"\nssh_port = 22\nssh_user = \"agent\"\ntier = \"owned\"\n" + "[hosts.FRACTAL-NORTH.capabilities]\narch = [\"x86_64\"]\ngpu = [\"nvidia-cuda\"]\nisolation = [\"sandbox\", \"bare-metal\"]\nos = [\"linux\"]\n" + "[hosts.FRACTAL-NORTH.wake]\nwol_broadcast = \"192.168.50.255\"\nwol_mac = \"aa:bb:cc:dd:ee:ff\"\nwol_port = 9\n\n" + "[hosts.hetzner-off]\ncpus = 8\nenabled = false\nram_gib = 16\nssh_host = \"hetzner-off\"\nssh_port = 22\nssh_user = \"agent\"\ntier = \"hetzner\"\n" + "[hosts.hetzner-off.capabilities]\narch = [\"arm64\"]\nisolation = [\"sandbox\"]\nos = [\"linux\"]\n");
+	DeviceGraph graph = DeviceGraphLoader.loadToml(path);
+	Expect.strEq(graph.localNode, "mbp21", "local_host mapped to localNode");
+	Expect.isTrue(graph.nodes.get("mbp21").isLocalHost(), "mbp21 is local");
+	Expect.strEq(graph.nodes.get("FRACTAL-NORTH").transport, "ssh://agent@FRACTAL-NORTH.local", "ssh transport");
+	Expect.strEq(graph.nodes.get("FRACTAL-NORTH").wake.wolMac, "aa:bb:cc:dd:ee:ff", "wol mac");
+	Expect.strEq(graph.nodes.get("FRACTAL-NORTH").wake.broadcast, "192.168.50.255", "wol broadcast");
+	Expect.intEq((long long)graph.nodes.get("FRACTAL-NORTH").wake.initrdSshPort, 2222LL, "initrd port");
+
+	var armJob = JobSpec("arm", "true");
+	armJob.requires.put("os", "linux");
+	armJob.requires.put("arch", "arm64");
+	Expect.isTrue(graph.selectNode(armJob) == null, "disabled host never scheduled");
+}
+
+int main() { return TestSuite("DeviceGraph").add("multihop containment and wake hops", testMultihopContainmentAndWakeHops).add("three-hop SSH jump chain", testThreeHopSshJumpChain).add("capability matching trust tiers and targets", testCapabilityMatchingTrustTiersAndTargets).add("NixOS hosts catalog schema", testNixosHostsCatalogSchema).run(); }

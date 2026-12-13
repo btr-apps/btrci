@@ -1,0 +1,297 @@
+//! Explicit cache selection, invalidation keys, and executor mount/environment generation.
+
+import ./DeviceGraph.btrc;
+import ./GitRepo.btrc;
+import ./Manifest.btrc;
+import ./PlatformInfo.btrc;
+
+/// Normalized cache selection parsed from `--cache` and `--no-cache`.
+class CacheSelection {
+	public string mode;
+	public Vector<string> names;
+
+	public CacheSelection(string mode = "default", Vector<string> names = []) {
+		self.mode = mode;
+		self.names = names;
+	}
+
+	/// Canonical mode label (`default`, `none`, or `selected:<sorted-names>`).
+	public string label() {
+		if (self.mode == "none") { return "none"; }
+		if (self.mode == "selected") {
+			Vector<string> sorted = self.names.sorted();
+			return f"selected:{sorted.join(",")}";
+		}
+		return "default";
+	}
+}
+
+/// One resolved cache entry with host path and invalidation key.
+class ResolvedCache {
+	public CacheSpec spec;
+	public string hostPath;
+	public string resolvedKey;
+
+	public ResolvedCache(CacheSpec spec, string hostPath, string resolvedKey) {
+		self.spec = spec;
+		self.hostPath = hostPath;
+		self.resolvedKey = resolvedKey;
+	}
+
+	/// JSON summary object for `btrci plan --json`.
+	public JSONValue toJson() {
+		JSONValue obj = JSONValue.makeObject();
+		obj.set("name", JSONValue.makeString(self.spec.name));
+		obj.set("scope", JSONValue.makeString(self.spec.scope));
+		obj.set("host_path", JSONValue.makeString(self.hostPath));
+		obj.set("mount", JSONValue.makeString(self.spec.mount));
+		obj.set("url", JSONValue.makeString(self.spec.url));
+		obj.set("env", JSONValue.makeString(self.spec.env));
+		obj.set("key", JSONValue.makeString(self.resolvedKey));
+		return obj;
+	}
+}
+
+/// Complete cache environment variables, unset list, and container/VM mounts for a job.
+class CacheAttachments {
+	public string cacheMode;
+	public Vector<ResolvedCache> caches;
+	public Map<string, string> env;
+	public Vector<string> unsetEnv;
+	public Vector<string> podmanMounts;
+	public Vector<string> btrvmShares;
+
+	public CacheAttachments(string cacheMode) {
+		self.cacheMode = cacheMode;
+		self.caches = [];
+		self.env = {};
+		self.unsetEnv = [];
+		self.podmanMounts = [];
+		self.btrvmShares = [];
+	}
+
+	/// `KEY=VALUE` assignments sorted by key for child process execution.
+	public Vector<string> envAssignments() {
+		Vector<string> keys = [];
+		for k, _ in self.env {
+			keys.push(k);
+		}
+		keys.sort();
+		Vector<string> out = [];
+		for k in keys {
+			out.push(f"{k}={self.env.get(k)}");
+		}
+		return out;
+	}
+
+	/// JSON array of cache summaries for `btrci plan --json`.
+	public JSONValue summaryJson() {
+		JSONValue arr = JSONValue.makeArray();
+		for item in self.caches {
+			arr.push(item.toJson());
+		}
+		return arr;
+	}
+}
+
+/// Parses cache CLI flags and resolves per-job mounts, shares, and environment variables.
+class CacheResolver {
+	/// Parses `--cache` and `--no-cache` flags into a normalized `CacheSelection`.
+	class CacheSelection parseSelection(Vector<string> cacheArgs = [], bool noCache = false) {
+		Vector<string> tokens = [];
+		for raw in cacheArgs {
+			for part in Strings.split(raw, ",") {
+				string cleaned = part.trim();
+				if (!cleaned.isEmpty()) { tokens.push(cleaned); }
+			}
+		}
+
+		if (noCache) {
+			Vector<string> nonNone = [];
+			for tok in tokens {
+				if (tok.toLower() != "none") { nonNone.push(tok); }
+			}
+			if (!nonNone.isEmpty()) {
+				throw f"btrci: --no-cache cannot be combined with --cache {nonNone.join(",")}";
+			}
+			return CacheSelection("none", []);
+		}
+
+		if (tokens.isEmpty()) {
+			return CacheSelection("default", []);
+		}
+
+		bool hasNone = false;
+		bool hasDefault = false;
+		Vector<string> distinctLower = [];
+		for tok in tokens {
+			string lo = tok.toLower();
+			if (lo == "none") { hasNone = true; }
+			if (lo == "default") { hasDefault = true; }
+			if (!distinctLower.contains(lo)) { distinctLower.push(lo); }
+		}
+
+		if (hasNone) {
+			if (distinctLower.length > 1) {
+				throw "btrci: --cache none cannot be combined with other cache names";
+			}
+			return CacheSelection("none", []);
+		}
+		if (hasDefault) {
+			if (distinctLower.length > 1) {
+				throw "btrci: --cache default cannot be combined with specific cache names";
+			}
+			return CacheSelection("default", []);
+		}
+
+		Vector<string> deduped = [];
+		for tok in tokens {
+			if (!deduped.contains(tok)) { deduped.push(tok); }
+		}
+		return CacheSelection("selected", deduped);
+	}
+
+	class string podmanMountOpt(string scope) {
+		if (scope == "shared-ro") { return "ro"; }
+		if (scope == "ephemeral-overlay") { return "O"; }
+		return "rw";
+	}
+
+	class string btrvmShareMode(string scope) {
+		if (scope == "shared-ro") { return "ro"; }
+		if (scope == "ephemeral-overlay") { return "overlay"; }
+		return "rw";
+	}
+
+	class string resolveInvalidationKey(CacheSpec spec, Map<string, string> treeMap, GitRepo? gitRepo, string commit) {
+		if (spec.key.isEmpty()) { return ""; }
+		if (treeMap.contains(spec.key)) {
+			return f"blob:{treeMap.get(spec.key)}";
+		}
+		if (gitRepo != null) {
+			ExecResult proc = gitRepo.run(["rev-parse", f"{commit}:{spec.key}"], false);
+			if (proc.ok() && !proc.trimmed().isEmpty()) {
+				return f"blob:{proc.trimmed()}";
+			}
+		}
+		return spec.key;
+	}
+
+	/// Resolves active caches, executor mounts/shares, and env vars for a job.
+	class CacheAttachments resolve(Manifest manifest, JobSpec job, DeviceNode hostNode, DeviceNode targetNode, CacheSelection selection, Map<string, string> treeMap, GitRepo? gitRepo = null, string commit = "HEAD") {
+		if (selection.mode == "selected") {
+			Vector<string> unknown = [];
+			for name in selection.names {
+				if (!manifest.caches.contains(name)) { unknown.push(name); }
+			}
+			if (!unknown.isEmpty()) {
+				Vector<string> known = manifest.cacheOrder.sorted();
+				string knownText = known.isEmpty() ? "(none)" : known.join(", ");
+				throw f"btrci: unknown cache(s): {unknown.join(", ")}; manifest declares: {knownText}";
+			}
+		}
+
+		if (selection.mode == "none") {
+			var cold = CacheAttachments("none");
+			cold.env.put("BTRCI_CACHE_MODE", "none");
+			Vector<string> unsetVars = [];
+			for cname in manifest.cacheOrder {
+				string envVar = manifest.caches.get(cname).env;
+				if (!envVar.isEmpty() && !unsetVars.contains(envVar)) {
+					unsetVars.push(envVar);
+				}
+			}
+			unsetVars.sort();
+			cold.unsetEnv = unsetVars;
+			return cold;
+		}
+
+		Vector<string> chosen = [];
+		if (selection.mode == "selected") {
+			for name in selection.names {
+				chosen.push(name);
+			}
+		} else {
+			if (job.hasExplicitCaches) {
+				for name in job.caches {
+					if (manifest.caches.contains(name)) { chosen.push(name); }
+				}
+			} else {
+				chosen = manifest.cacheOrder.sorted();
+			}
+			if (targetNode.kind == "btrvm" && !targetNode.sharedCaches.isEmpty()) {
+				Vector<string> filtered = [];
+				for name in chosen {
+					CacheSpec spec = manifest.caches.get(name);
+					if (targetNode.sharedCaches.contains(name) || !spec.url.isEmpty()) {
+						filtered.push(name);
+					}
+				}
+				chosen = filtered;
+			}
+		}
+
+		var att = CacheAttachments(selection.label());
+		att.env.put("BTRCI_CACHE_MODE", selection.label());
+
+		for name in chosen {
+			CacheSpec spec = manifest.caches.get(name);
+			string rawHostPath = hostNode.caches.contains(name) ? hostNode.caches.get(name) : spec.path;
+			string hostPath = (hostNode.isLocalHost() && rawHostPath.startsWith("~")) ? PlatformInfo.expandUser(rawHostPath) : rawHostPath;
+			string key = CacheResolver.resolveInvalidationKey(spec, treeMap, gitRepo, commit);
+			att.caches.push(ResolvedCache(spec, hostPath, key));
+
+			if (targetNode.kind == "podman") {
+				string mountTarget = !spec.mount.isEmpty() ? spec.mount : (spec.scope != "host" ? hostPath : "");
+				if (!hostPath.isEmpty() && !mountTarget.isEmpty() && (spec.scope != "host" || !spec.mount.isEmpty())) {
+					string opt = CacheResolver.podmanMountOpt(spec.scope);
+					att.podmanMounts.push(f"{hostPath}:{mountTarget}:{opt}");
+				}
+				if (!spec.env.isEmpty()) {
+					if (!spec.url.isEmpty()) {
+						att.env.put(spec.env, spec.url);
+					} else if (!mountTarget.isEmpty()) {
+						att.env.put(spec.env, mountTarget);
+					}
+				}
+			} else if (targetNode.kind == "btrvm") {
+				if (!hostPath.isEmpty() && spec.scope != "host") {
+					string mode = CacheResolver.btrvmShareMode(spec.scope);
+					att.btrvmShares.push(f"{name}:{hostPath}:{mode}");
+				}
+				if (!spec.env.isEmpty()) {
+					if (!spec.url.isEmpty()) {
+						att.env.put(spec.env, spec.url);
+					} else if (!spec.mount.isEmpty()) {
+						att.env.put(spec.env, spec.mount);
+					} else if (!hostPath.isEmpty()) {
+						att.env.put(spec.env, f"/mnt/btrci-caches/{name}");
+					}
+				}
+			} else {
+				if (!spec.env.isEmpty()) {
+					if (!spec.url.isEmpty()) {
+						att.env.put(spec.env, spec.url);
+					} else if (!hostPath.isEmpty()) {
+						att.env.put(spec.env, hostPath);
+					}
+				}
+			}
+		}
+
+		if (selection.mode == "selected") {
+			Vector<string> unsetVars = [];
+			for cname in manifest.cacheOrder {
+				if (chosen.contains(cname)) { continue; }
+				string envVar = manifest.caches.get(cname).env;
+				if (!envVar.isEmpty() && !att.env.contains(envVar) && !unsetVars.contains(envVar)) {
+					unsetVars.push(envVar);
+				}
+			}
+			unsetVars.sort();
+			att.unsetEnv = unsetVars;
+		}
+
+		return att;
+	}
+}

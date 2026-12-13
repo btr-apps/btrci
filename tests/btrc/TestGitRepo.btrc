@@ -1,0 +1,75 @@
+//! Unit tests for `GitRepo` remote detection, glob-scoped trees, bundles, and `refs/notes/btrci`.
+
+import Library.System.FileSystem;
+import Library.Testing;
+
+import btrci.GitRepo;
+
+void initRepo(GitRepo repo) {
+	repo.run(["init", "-q"]);
+	repo.run(["config", "user.name", "tester"]);
+	repo.run(["config", "user.email", "tester@example.invalid"]);
+	repo.run(["config", "commit.gpgsign", "false"]);
+}
+
+void testParseGitHubRepoVariants() {
+	Expect.strEq(GitRepo.parseGitHubRepo("git@github.com:btr-apps/btrci.git") ?? "", "btr-apps/btrci", "ssh .git");
+	Expect.strEq(GitRepo.parseGitHubRepo("git@github.com:btr-apps/btrci") ?? "", "btr-apps/btrci", "ssh plain");
+	Expect.strEq(GitRepo.parseGitHubRepo("https://github.com/btr-apps/btrc.git") ?? "", "btr-apps/btrc", "https .git");
+	Expect.strEq(GitRepo.parseGitHubRepo("https://github.com/btr-apps/btrc/") ?? "", "btr-apps/btrc", "https slash");
+	Expect.strEq(GitRepo.parseGitHubRepo("ssh://git@github.com/owner/repo.git") ?? "", "owner/repo", "ssh scheme");
+	Expect.isTrue(GitRepo.parseGitHubRepo("git@gitlab.com:owner/repo.git") == null, "gitlab rejected");
+	Expect.isTrue(GitRepo.parseGitHubRepo("/Users/me/.cache/hub.git") == null, "local path rejected");
+}
+
+void testRemotePrecedence() {
+	var dir = TestDir("btrci-remote-");
+	var repo = GitRepo(dir.path);
+	initRepo(repo);
+	repo.run(["remote", "add", "origin", "git@github.com:other/fork.git"]);
+	repo.run(["remote", "add", "github", "git@github.com:btr-apps/btrc.git"]);
+
+	GitRemote detected = repo.detectGitHubRemote();
+	Expect.strEq(detected.name, "github", "github remote beats origin");
+	Expect.strEq(detected.repoSlug, "btr-apps/btrc", "github slug");
+
+	GitRemote explicit = repo.detectGitHubRemote("origin");
+	Expect.strEq(explicit.name, "origin", "explicit --remote respected");
+	Expect.strEq(explicit.repoSlug, "other/fork", "explicit slug");
+}
+
+void testScopedTreeGlobsAndNotesUpsert() {
+	var dir = TestDir("btrci-gitops-");
+	var repo = GitRepo(dir.path);
+	initRepo(repo);
+	dir.writeFile("src/App.btrc", "int main() { return 0; }\n");
+	dir.writeFile("docs/notes.md", "docs\n");
+	dir.writeFile(".github/ci/fleet.toml", "schema = 2\n");
+	repo.run(["add", "."]);
+	repo.run(["commit", "-qm", "init"]);
+
+	Expect.isTrue(repo.isClean(), "clean after commit");
+	string sha = repo.head();
+	Expect.intEq((long long)sha.length, 40LL, "40-char HEAD sha");
+
+	Vector<TreeEntry> scoped = repo.scopedTreeEntries(["src/**"], "HEAD", [".github/ci/fleet.toml"]);
+	Expect.intEq((long long)scoped.length, 2LL, "scoped matches src and alwaysInclude manifest");
+	Expect.strEq(scoped.get(0).path, ".github/ci/fleet.toml", "manifest included");
+	Expect.strEq(scoped.get(1).path, "src/App.btrc", "src file included");
+
+	JSONValue receipt = JSONValue.makeObject();
+	receipt.set("status", JSONValue.makeString("passed"));
+	receipt.set("context", JSONValue.makeString("local/linux-x86_64/unit"));
+	receipt.set("input_hash", JSONValue.makeString("abc123"));
+	repo.upsertNote(sha, receipt);
+
+	Vector<JSONValue> notes = repo.readNotes(sha);
+	Expect.intEq((long long)notes.length, 1LL, "1 note receipt stored");
+	Expect.strEq(notes.get(0).get("context").asString(), "local/linux-x86_64/unit", "note context round-trips");
+
+	string bundlePath = dir.join("out.bundle");
+	repo.createBundle(sha, bundlePath);
+	Expect.isTrue(FileSystem.isFile(bundlePath), "git bundle created");
+}
+
+int main() { return TestSuite("GitRepo").add("parse GitHub repo variants", testParseGitHubRepoVariants).add("remote precedence", testRemotePrecedence).add("scoped tree globs and notes upsert", testScopedTreeGlobsAndNotesUpsert).run(); }
