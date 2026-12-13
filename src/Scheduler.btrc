@@ -1,0 +1,841 @@
+//! DAG planner, wake orchestrator, and lock/resource-aware job scheduler.
+
+import Library.System.FileSystem;
+import Library.System.Platform;
+import Library.System.Process;
+import Library.System.Terminal.Console;
+
+import ./CacheResolver.btrc;
+import ./DeviceGraph.btrc;
+import ./Executor.btrc;
+import ./GitHubStatuses.btrc;
+import ./GitRepo.btrc;
+import ./HostWake.btrc;
+import ./Manifest.btrc;
+import ./PlatformInfo.btrc;
+import ./ReceiptStore.btrc;
+import ./SlotLock.btrc;
+
+/// A single resolved job inside an `ExecutionPlan`.
+class PlannedJob {
+	public JobSpec job;
+	public string action;
+	public DeviceNode? node;
+	public DeviceNode? hostNode;
+	public string resolvedPlatform;
+	public Vector<string> path;
+	public Vector<string> wakeHops;
+	public string inputHash;
+	public string inputsMode;
+	public CacheAttachments attachments;
+	public DedupeHit? dedupeHit;
+	public string reason;
+
+	public PlannedJob(JobSpec job, string action, DeviceNode? node, DeviceNode? hostNode, string resolvedPlatform, Vector<string> path, Vector<string> wakeHops, string inputHash, string inputsMode, CacheAttachments attachments, DedupeHit? dedupeHit = null, string reason = "") {
+		self.job = job;
+		self.action = action;
+		self.node = node;
+		self.hostNode = hostNode;
+		self.resolvedPlatform = resolvedPlatform;
+		self.path = path;
+		self.wakeHops = wakeHops;
+		self.inputHash = inputHash;
+		self.inputsMode = inputsMode;
+		self.attachments = attachments;
+		self.dedupeHit = dedupeHit;
+		self.reason = reason;
+	}
+
+	/// JSON representation matching `btrci plan --json`.
+	public JSONValue toJson() {
+		JSONValue obj = JSONValue.makeObject();
+		DeviceNode? n = self.node;
+		DeviceNode? h = self.hostNode;
+		DedupeHit? hit = self.dedupeHit;
+
+		obj.set("job", JSONValue.makeString(self.job.name));
+		obj.set("action", JSONValue.makeString(self.action));
+		obj.set("node", n != null ? JSONValue.makeString(n.name) : JSONValue.makeNull());
+		obj.set("kind", n != null ? JSONValue.makeString(n.kind) : JSONValue.makeNull());
+		obj.set("host", h != null ? JSONValue.makeString(h.name) : JSONValue.makeNull());
+		obj.set("tier", n != null ? JSONValue.makeString(n.tier) : JSONValue.makeNull());
+		obj.set("platform", JSONValue.makeString(self.resolvedPlatform));
+		obj.set("context", JSONValue.makeString(self.job.contextFor(self.resolvedPlatform)));
+
+		JSONValue pathArr = JSONValue.makeArray();
+		for p in self.path { pathArr.push(JSONValue.makeString(p)); }
+		obj.set("path", pathArr);
+
+		JSONValue wakeArr = JSONValue.makeArray();
+		for w in self.wakeHops { wakeArr.push(JSONValue.makeString(w)); }
+		obj.set("wake_hops", wakeArr);
+
+		JSONValue lockArr = JSONValue.makeArray();
+		for lk in self.job.locks { lockArr.push(JSONValue.makeString(lk)); }
+		obj.set("locks", lockArr);
+
+		JSONValue depArr = JSONValue.makeArray();
+		for dep in self.job.dependsOn { depArr.push(JSONValue.makeString(dep)); }
+		obj.set("depends_on", depArr);
+
+		string isolation = self.job.requires.contains("isolation") ? self.job.requires.get("isolation") : "bare-metal";
+		obj.set("isolation", JSONValue.makeString(isolation));
+
+		string vmImg = !self.job.vmImage.isEmpty() ? self.job.vmImage : (n != null ? n.vmImage : "");
+		obj.set("vm_image", JSONValue.makeString(vmImg));
+		string cp = !self.job.checkpoint.isEmpty() ? self.job.checkpoint : (n != null ? n.checkpoint : "");
+		obj.set("checkpoint", JSONValue.makeString(cp));
+		string gsh = (n != null && n.kind == "btrvm") ? (!self.job.guestShell.isEmpty() ? self.job.guestShell : n.guestShell) : "";
+		obj.set("guest_shell", JSONValue.makeString(gsh));
+		string cimg = (n != null && n.kind == "podman") ? n.image : "";
+		obj.set("container_image", JSONValue.makeString(cimg));
+
+		obj.set("input_hash", JSONValue.makeString(self.inputHash));
+		obj.set("inputs_mode", JSONValue.makeString(self.inputsMode));
+		obj.set("cache_mode", JSONValue.makeString(self.attachments.cacheMode));
+		obj.set("caches", self.attachments.summaryJson());
+
+		JSONValue podMounts = JSONValue.makeArray();
+		for m in self.attachments.podmanMounts { podMounts.push(JSONValue.makeString(m)); }
+		obj.set("podman_mounts", podMounts);
+
+		JSONValue vmShares = JSONValue.makeArray();
+		for s in self.attachments.btrvmShares { vmShares.push(JSONValue.makeString(s)); }
+		obj.set("btrvm_shares", vmShares);
+
+		obj.set("dedupe_source", hit != null ? JSONValue.makeString(hit.source) : JSONValue.makeNull());
+		obj.set("reason", JSONValue.makeString(self.reason));
+		return obj;
+	}
+}
+
+/// Complete resolved execution plan for `HEAD`.
+class ExecutionPlan {
+	public int schema;
+	public string manifestPath;
+	public string repo;
+	public string commit;
+	public string treeHash;
+	public string localNode;
+	public string cacheMode;
+	public Vector<PlannedJob> items;
+
+	public ExecutionPlan(int schema, string manifestPath, string repo, string commit, string treeHash, string localNode, string cacheMode) {
+		self.schema = schema;
+		self.manifestPath = manifestPath;
+		self.repo = repo;
+		self.commit = commit;
+		self.treeHash = treeHash;
+		self.localNode = localNode;
+		self.cacheMode = cacheMode;
+		self.items = [];
+	}
+
+	/// Deduplicated wake hop order across all dispatched jobs.
+	public Vector<string> wakeOrder() {
+		Vector<string> ordered = [];
+		for item in self.items {
+			if (item.action != "dispatch") { continue; }
+			for hop in item.wakeHops {
+				if (!ordered.contains(hop)) { ordered.push(hop); }
+			}
+		}
+		return ordered;
+	}
+
+	/// JSON object for `btrci plan --json`.
+	public JSONValue toJson() {
+		JSONValue obj = JSONValue.makeObject();
+		obj.set("schema", JSONValue.makeInt(self.schema));
+		obj.set("manifest", JSONValue.makeString(self.manifestPath));
+		obj.set("repo", JSONValue.makeString(self.repo));
+		obj.set("commit", JSONValue.makeString(self.commit));
+		obj.set("tree_hash", JSONValue.makeString(self.treeHash));
+		obj.set("local_node", JSONValue.makeString(self.localNode));
+		obj.set("cache_mode", JSONValue.makeString(self.cacheMode));
+
+		JSONValue wakeArr = JSONValue.makeArray();
+		for hop in self.wakeOrder() { wakeArr.push(JSONValue.makeString(hop)); }
+		obj.set("wake_order", wakeArr);
+
+		JSONValue planArr = JSONValue.makeArray();
+		for item in self.items { planArr.push(item.toJson()); }
+		obj.set("plan", planArr);
+		return obj;
+	}
+
+	/// Formats a hop sequence as `a -> b -> c`.
+	class string formatRoute(Vector<string> hops) {
+		string sep = " -> ";
+		return hops.join(sep);
+	}
+
+	/// Human-readable table for `btrci plan`.
+	public string formatText() {
+		string shortSha = self.commit.length >= 12 ? self.commit.substring(0, 12) : self.commit;
+		string shortTree = self.treeHash.length >= 12 ? self.treeHash.substring(0, 12) : self.treeHash;
+		Vector<string> lines = [f"btrci plan: {shortSha} (tree {shortTree}, schema {self.schema}, cache={self.cacheMode})"];
+		Vector<string> wakes = self.wakeOrder();
+		if (!wakes.isEmpty()) {
+			lines.push(f"  wake hops: {ExecutionPlan.formatRoute(wakes)}");
+		}
+		if (self.items.isEmpty()) {
+			lines.push("  (no jobs selected)");
+			return lines.join("\n");
+		}
+		for item in self.items {
+			string shortHash = item.inputHash.length >= 12 ? item.inputHash.substring(0, 12) : item.inputHash;
+			if (item.action == "skip-cached") {
+				DedupeHit? hit = item.dedupeHit;
+				string src = hit != null ? hit.source : "cache";
+				lines.push(f"  SKIP      {item.job.name}  [{src}]  {item.job.contextFor(item.resolvedPlatform)}  digest={shortHash}");
+				continue;
+			}
+			if (item.action == "unmatched") {
+				string why = item.reason.isEmpty() ? "no capable node" : item.reason;
+				lines.push(f"  UNMATCHED {item.job.name}  ({why})");
+				continue;
+			}
+			DeviceNode? node = item.node;
+			if (node == null) { continue; }
+			Vector<string> details = [f"kind={node.kind}", f"route={ExecutionPlan.formatRoute(item.path)}"];
+			if (!item.wakeHops.isEmpty()) { details.push(f"wake={item.wakeHops.join(",")}"); }
+			if (node.kind == "podman" && !node.image.isEmpty()) { details.push(f"image={node.image}"); }
+			if (node.kind == "btrvm") {
+				string cp = !item.job.checkpoint.isEmpty() ? item.job.checkpoint : node.checkpoint;
+				string sh = !item.job.guestShell.isEmpty() ? item.job.guestShell : node.guestShell;
+				string targetVm = !node.vmDir.isEmpty() ? node.vmDir : node.vmImage;
+				details.push(f"btrvm={targetVm}");
+				if (!cp.isEmpty()) { details.push(f"checkpoint={cp}"); }
+				if (!sh.isEmpty()) { details.push(f"shell={sh}"); }
+			}
+			if (!item.job.locks.isEmpty()) { details.push(f"locks={item.job.locks.join(",")}"); }
+			if (!item.attachments.caches.isEmpty()) {
+				Vector<string> cnames = [];
+				for c in item.attachments.caches { cnames.push(c.spec.name); }
+				details.push(f"caches={cnames.join(",")}");
+			} else if (item.attachments.cacheMode == "none") {
+				details.push("caches=none");
+			}
+			lines.push(f"  RUN       {item.job.name}  {details.join("  ")}  digest={shortHash}");
+		}
+		return lines.join("\n");
+	}
+}
+
+/// Active job handle tracked by the event-driven parallel DAG scheduler.
+class RunningJobHandle {
+	public PlannedJob item;
+	public BackgroundProcess process;
+	public PreparedCommand prepared;
+	public InFlightLease lease;
+	public Vector<SlotLease> slotLeases;
+	public string logPath;
+	public string archiveLogPath;
+	public int logOffset;
+	public Timer timer;
+	public int timeoutSec;
+	public bool timedOut;
+
+	public RunningJobHandle(PlannedJob item, BackgroundProcess process, PreparedCommand prepared, InFlightLease lease, Vector<SlotLease> slotLeases, string logPath, string archiveLogPath, int timeoutSec) {
+		self.item = item;
+		self.process = process;
+		self.prepared = prepared;
+		self.lease = lease;
+		self.slotLeases = slotLeases;
+		self.logPath = logPath;
+		self.archiveLogPath = archiveLogPath;
+		self.logOffset = 0;
+		self.timer = Timer();
+		self.timer.start();
+		self.timeoutSec = timeoutSec;
+		self.timedOut = false;
+	}
+}
+
+/// Builds dependency-ordered execution plans from manifest, device graph, caches, and receipts.
+class PlanBuilder {
+	class void visitDep(Manifest manifest, string name, Vector<string> visited, Vector<string> visiting, Vector<JobSpec> ordered) {
+		if (visited.contains(name)) { return; }
+		if (visiting.contains(name)) {
+			throw f"btrci: dependency cycle involving job '{name}'";
+		}
+		if (!manifest.hasJob(name)) {
+			throw f"btrci: unknown dependency '{name}' in {manifest.path}";
+		}
+		visiting.push(name);
+		JobSpec job = manifest.jobs.get(name);
+		for dep in job.dependsOn {
+			PlanBuilder.visitDep(manifest, dep, visited, visiting, ordered);
+		}
+		Vector<string> nextVisiting = [];
+		for v in visiting {
+			if (v != name) { nextVisiting.push(v); }
+		}
+		visiting.clear();
+		for v in nextVisiting { visiting.push(v); }
+		visited.push(name);
+		ordered.push(job);
+	}
+
+	/// Expands `depends_on` and returns jobs in topological order, rejecting cycles.
+	class Vector<JobSpec> toposortJobs(Manifest manifest, Vector<string> selectedNames) {
+		Vector<string> visited = [];
+		Vector<string> visiting = [];
+		Vector<JobSpec> ordered = [];
+		for name in selectedNames {
+			PlanBuilder.visitDep(manifest, name, visited, visiting, ordered);
+		}
+		return ordered;
+	}
+
+	/// Builds the resolved `ExecutionPlan` for `HEAD`.
+	class ExecutionPlan buildPlan(GitRepo gitRepo, Manifest manifest, DeviceGraph graph, ReceiptStore store, CacheSelection cacheSelection, Vector<string> jobNames = [], Vector<string> targets = [], string actor = "", bool checkGitHub = false, string preferredRemote = "") {
+		string commit = gitRepo.head();
+		string treeHash = gitRepo.tree(commit);
+		string here = PlatformInfo.currentPlatform();
+		string relManifest = manifest.relativePath(gitRepo.root());
+		Vector<string> chosenNames = [];
+		if (!jobNames.isEmpty()) {
+			for name in jobNames {
+				if (!manifest.hasJob(name)) {
+					throw f"btrci: {relManifest} names no job {name}; it names: {manifest.jobOrder.join(", ")}";
+				}
+				if (manifest.isLegacy() && !graph.configured && manifest.jobs.get(name).platform != here) {
+					string jobPlat = manifest.jobs.get(name).platform;
+					throw f"btrci: {name} is a {jobPlat} job and this is {here}; a pass here would not stand in for it";
+				}
+				chosenNames.push(name);
+			}
+		} else if (manifest.isLegacy() && !graph.configured) {
+			for name in manifest.jobOrder {
+				if (manifest.jobs.get(name).platform == here) {
+					chosenNames.push(name);
+				}
+			}
+		} else {
+			for name in manifest.jobOrder {
+				chosenNames.push(name);
+			}
+		}
+
+		Vector<JobSpec> orderedJobs = PlanBuilder.toposortJobs(manifest, chosenNames);
+		Map<string, string> treeMap = gitRepo.trackedBlobMap(commit);
+		string repoSlug = manifest.repo;
+		if (repoSlug.isEmpty() && checkGitHub) {
+			try {
+				repoSlug = gitRepo.detectGitHubRemote(preferredRemote).repoSlug;
+			} catch (string _) {
+				repoSlug = "";
+			}
+		}
+
+		Map<string, Vector<string>>? githubByCommit = null;
+		if (checkGitHub && !repoSlug.isEmpty()) {
+			Map<string, Vector<string>> ghMap = {};
+			Vector<string> siblingCommits = [commit];
+			for other in gitRepo.commitsWithTree(treeHash) {
+				if (!siblingCommits.contains(other)) { siblingCommits.push(other); }
+			}
+			for sha in siblingCommits {
+				ghMap.put(sha, GitHubStatuses.queryPassedStatuses(repoSlug, sha, manifest.trustedOwner));
+			}
+			githubByCommit = ghMap;
+		}
+
+		string trustedOwner = manifest.trustedOwner;
+		if (trustedOwner.isEmpty()) {
+			int slash = repoSlug.indexOf("/");
+			if (slash > 0) { trustedOwner = repoSlug.substring(0, slash); }
+		}
+		Vector<string> trustedActors = GitHubStatuses.trustedCreators(repoSlug, manifest.trustedOwner);
+		var plan = ExecutionPlan(manifest.schema, relManifest, repoSlug, commit, treeHash, graph.localNode, cacheSelection.label());
+
+		for job in orderedJobs {
+			DeviceNode? node = graph.selectNode(job, actor, trustedOwner, trustedActors, targets, true);
+			if (node == null) {
+				if (!targets.isEmpty() && jobNames.isEmpty()) { continue; }
+				DeviceNode fallback = graph.nodes.get(graph.localNode);
+				CacheAttachments att = CacheResolver.resolve(manifest, job, fallback, fallback, cacheSelection, treeMap, gitRepo, commit);
+				InputDigest dig = DigestCalculator.compute(manifest, job, fallback, treeHash, att, gitRepo, commit);
+				string why = f"no reachable node matches {job.capabilityProfile()}";
+				if (!targets.isEmpty()) { why = f"{why} for target {targets.join(",")}"; }
+				plan.items.push(PlannedJob(job, "unmatched", null, null, job.effectivePlatform(here), [], [], dig.digest, dig.inputsMode, att, null, why));
+				continue;
+			}
+
+			DeviceNode hostNode = graph.hostFor(node.name);
+			string resolvedPlat = job.effectivePlatform(node.platformLabel());
+			CacheAttachments att = CacheResolver.resolve(manifest, job, hostNode, node, cacheSelection, treeMap, gitRepo, commit);
+			InputDigest dig = DigestCalculator.compute(manifest, job, node, treeHash, att, gitRepo, commit);
+			DedupeHit? hit = store.lookupDedupe(commit, treeHash, job, resolvedPlat, dig.digest, dig.inputsMode, att.cacheMode, githubByCommit);
+
+			Vector<string> pathNames = [];
+			for p in graph.pathTo(node.name) { pathNames.push(p.name); }
+			Vector<string> wakeNames = [];
+			for w in graph.wakeHops(node.name) { wakeNames.push(w.name); }
+
+			plan.items.push(PlannedJob(job, hit != null ? "skip-cached" : "dispatch", node, hostNode, resolvedPlat, pathNames, wakeNames, dig.digest, dig.inputsMode, att, hit, ""));
+		}
+		return plan;
+	}
+}
+
+/// Executes job DAGs with wake orchestration, hardware locks, slots, logs, and dedupe.
+class Scheduler {
+	/// Builds the resolved `ExecutionPlan` for `HEAD`.
+	class ExecutionPlan buildPlan(GitRepo gitRepo, Manifest manifest, DeviceGraph graph, ReceiptStore store, CacheSelection cacheSelection, Vector<string> jobNames = [], Vector<string> targets = [], string actor = "", bool checkGitHub = false, string preferredRemote = "") { return PlanBuilder.buildPlan(gitRepo, manifest, graph, store, cacheSelection, jobNames, targets, actor, checkGitHub, preferredRemote); }
+
+	class void retractIfPublished(GitRepo gitRepo, JSONValue? earlier, string preferredRemote, string hostName) {
+		if (earlier == null || !earlier.has("published") || !earlier.get("published").isObject()) { return; }
+		if (earlier.get("published").keys().isEmpty()) { return; }
+		GitRemote detected = gitRepo.detectGitHubRemote(preferredRemote);
+		GitHubStatuses.retractPublished(detected.repoSlug, earlier, hostName);
+	}
+
+	/// Executes a resolved `ExecutionPlan`, enforcing clean tree, wake, locks, slots, logs, and dedupe.
+	class int executePlan(GitRepo gitRepo, Manifest manifest, DeviceGraph graph, ReceiptStore store, ExecutionPlan plan, bool runParallel = false, bool wake = false, bool dedupeEnabled = true, bool syncNotes = false, string preferredRemote = "", bool explicitJobs = false, string logDir = "", string locksDir = "") {
+		if (!gitRepo.isClean()) {
+			throw "btrci: the tree has changes or untracked files; a pass is recorded for a commit, so commit or remove them first";
+		}
+
+		Vector<PlannedJob> unmatched = [];
+		Vector<PlannedJob> runnable = [];
+		for item in plan.items {
+			if (item.action == "unmatched") { unmatched.push(item); }
+			else { runnable.push(item); }
+		}
+		if (!unmatched.isEmpty() && (explicitJobs || unmatched.length == plan.items.length)) {
+			Vector<string> parts = [];
+			for u in unmatched { parts.push(f"{u.job.name} ({u.reason})"); }
+			throw f"btrci: unmatched job(s): {parts.join(", ")}";
+		}
+		for u in unmatched {
+			Console.error(f"btrci: skipping unmatched job {u.job.name}: {u.reason}");
+		}
+		if (runnable.isEmpty()) { return 0; }
+
+		bool allLocalBare = true;
+		for item in runnable {
+			DeviceNode? n = item.node;
+			if (n == null || !n.isLocalHost()) {
+				allLocalBare = false;
+				break;
+			}
+		}
+		if (manifest.isLegacy() && !runParallel && allLocalBare && !dedupeEnabled) {
+			return Scheduler.executeLegacyLocal(gitRepo, store, plan, runnable, syncNotes, preferredRemote);
+		}
+
+		Vector<PlannedJob> dispatchItems = [];
+		for item in runnable {
+			DedupeHit? hit = item.dedupeHit;
+			if (dedupeEnabled && item.action == "skip-cached" && hit != null) {
+				store.materializeDedupeHit(hit, plan.commit, plan.treeHash, item.job, item.resolvedPlatform, item.inputHash, item.inputsMode, item.attachments);
+				string shortHash = item.inputHash.length >= 12 ? item.inputHash.substring(0, 12) : item.inputHash;
+				Console.log(f"btrci: {item.job.name}: skipped (dedupe hit via {hit.source}, digest {shortHash})");
+				Console.flush();
+				continue;
+			}
+			dispatchItems.push(item);
+		}
+		if (dispatchItems.isEmpty()) { return 0; }
+
+		if (wake) {
+			Vector<string> wakeHosts = [];
+			for item in dispatchItems {
+				for hop in item.wakeHops {
+					if (!wakeHosts.contains(hop)) { wakeHosts.push(hop); }
+				}
+			}
+			var waker = HostWake(SystemWakeTransport());
+			for hostName in wakeHosts {
+				DeviceNode hopNode = graph.nodes.get(hostName);
+				Vector<DeviceNode> sshChain = graph.sshHops(hostName);
+				Vector<DeviceNode> jumps = [];
+				for (int i = 0; i + 1 < sshChain.length; i++) { jumps.push(sshChain.get(i)); }
+				WakeResult res = waker.wakeNode(hopNode, 90, 2000, false, jumps);
+				Console.log(f"btrci: wake {hostName}: {res.message}");
+				Console.flush();
+				if (!res.ready()) { return res.exitCode(); }
+			}
+		}
+
+		return Scheduler.executeDag(gitRepo, graph, store, plan, dispatchItems, runParallel, syncNotes, preferredRemote, logDir, locksDir);
+	}
+
+	/// Exact legacy single-host local execution semantics (adjacent light groups, litter, retraction).
+	class int executeLegacyLocal(GitRepo gitRepo, ReceiptStore store, ExecutionPlan plan, Vector<PlannedJob> items, bool syncNotes, string preferredRemote) {
+		string commit = plan.commit;
+		string treeHash = plan.treeHash;
+		string shortSha = commit.length >= 12 ? commit.substring(0, 12) : commit;
+		Vector<string> failed = [];
+		string littered = "";
+
+		// Group adjacent `light = true` jobs so they run concurrently.
+		Vector<Vector<PlannedJob>> groups = [];
+		for item in items {
+			if (item.job.light && !groups.isEmpty() && groups.get(groups.length - 1).get(0).job.light) {
+				groups.get(groups.length - 1).push(item);
+			} else {
+				groups.push([item]);
+			}
+		}
+
+		for group in groups {
+			var timer = Timer();
+			timer.start();
+			Vector<int> codes = [];
+			Vector<int> secs = [];
+
+			if (group.length == 1) {
+				PlannedJob item = group.get(0);
+				var lease = InFlightLease(item.inputHash, item.job.capabilityProfile(), item.job.name);
+				LeaseResult lres = lease.acquireOrFollow();
+				if (lres.attached) {
+					codes.push(lres.exitCode);
+					secs.push((int)timer.elapsed());
+				} else {
+					Console.log(f"btrci: {item.job.name}: {item.job.run}");
+					Console.flush();
+					int rc = 1;
+					try {
+						var prep = PreparedCommand("sh", ["-c", item.job.run], gitRepo.root());
+						prep.env = item.attachments.envAssignments();
+						prep.unsetEnv = item.attachments.unsetEnv;
+						BackgroundProcess proc = Executor.startBackground(prep, lres.logPath);
+						int offset = 0;
+						while (true) {
+							offset = Executor.drainLogToConsole(lres.logPath, offset);
+							ProcessStatus? st = proc.tryWait();
+							if (st != null) {
+								offset = Executor.drainLogToConsole(lres.logPath, offset);
+								rc = proc.code();
+								break;
+							}
+							Timer.sleepMillis(25);
+						}
+					} finally {
+						lease.finish(rc);
+					}
+					codes.push(rc);
+					secs.push((int)timer.elapsed());
+				}
+			} else {
+				Vector<BackgroundProcess> procs = [];
+				for item in group {
+					Console.log(f"btrci: {item.job.name}: {item.job.run}");
+					Console.flush();
+					BackgroundProcess proc = Process.start("sh", ["-c", item.job.run], environment=item.attachments.envAssignments(), unsetEnvironment=item.attachments.unsetEnv, cwd=gitRepo.root(), stdout=COMMAND_OUTPUT_STREAM, stderr=COMMAND_OUTPUT_STREAM, stdinMode=CHILD_STDIN_NULL, killOnDrop=true);
+					procs.push(proc);
+				}
+				for proc in procs {
+					codes.push(proc.wait());
+					secs.push((int)timer.elapsed());
+				}
+			}
+
+			if (gitRepo.head() != commit) {
+				Vector<string> gnames = [];
+				for g in group { gnames.push(g.job.name); }
+				throw f"btrci: HEAD moved during {gnames.join(" and ")}; nothing recorded";
+			}
+
+			string left = gitRepo.statusPorcelain();
+			if (!left.isEmpty() && littered.isEmpty()) {
+				Vector<string> gnames = [];
+				for g in group { gnames.push(g.job.name); }
+				Console.error(f"btrci: {gnames.join(" or ")} left the tree changed:\n{left}");
+			}
+
+			string hostName = PlatformInfo.hostname();
+			for (int idx = 0; idx < group.length; idx++) {
+				PlannedJob item = group.get(idx);
+				int code = codes.get(idx);
+				int seconds = secs.get(idx);
+				if (code != 0) {
+					JSONValue? earlier = store.forget(treeHash, item.job.name, item.inputHash);
+					Scheduler.retractIfPublished(gitRepo, earlier, preferredRemote, hostName);
+					Console.log(f"btrci: {item.job.name} FAILED (exit {code}); nothing recorded");
+				} else if (!littered.isEmpty()) {
+					Console.log(f"btrci: {item.job.name} passed, but {littered} had left the tree changed before it ran; nothing recorded");
+				} else if (!left.isEmpty()) {
+					Console.log(f"btrci: {item.job.name} passed but the tree is changed; nothing recorded");
+				} else {
+					DeviceNode? n = item.node;
+					string nodeName = n != null ? n.name : hostName;
+					JSONValue entry = store.recordPass(commit, treeHash, item.job, item.resolvedPlatform, nodeName, hostName, seconds, item.inputHash, item.inputsMode, item.attachments, syncNotes);
+					int recordedSec = ReceiptStore.jsonInt(entry, "seconds", seconds);
+					string firstSuffix = recordedSec != seconds ? f" (first run: {recordedSec} s)" : "";
+					Console.log(f"btrci: {item.job.name} passed in {seconds} s; recorded for {shortSha}{firstSuffix}");
+				}
+				Console.flush();
+				if (code != 0 || !left.isEmpty() || !littered.isEmpty()) {
+					failed.push(item.job.name);
+				}
+			}
+
+			if (!left.isEmpty() && littered.isEmpty()) {
+				Vector<string> gnames = [];
+				for g in group { gnames.push(g.job.name); }
+				littered = gnames.join(" or ");
+			}
+		}
+
+		return failed.isEmpty() ? 0 : 1;
+	}
+
+	class void writeArchiveLog(string srcLog, string archivePath) {
+		if (archivePath.isEmpty() || srcLog.isEmpty() || !FileSystem.isFile(srcLog)) { return; }
+		string parent = PathTools.dirname(archivePath);
+		if (!parent.isEmpty() && !FileSystem.isDir(parent)) {
+			FileSystem.mkdirp(parent, 0o755);
+		}
+		FileSystem.writeText(archivePath, FileSystem.readText(srcLog));
+	}
+
+	/// Event-driven resource-, lock-, slot-, and dependency-aware DAG scheduler.
+	class int executeDag(GitRepo gitRepo, DeviceGraph graph, ReceiptStore store, ExecutionPlan plan, Vector<PlannedJob> items, bool runParallel, bool syncNotes, string preferredRemote, string logDir, string locksDir) {
+		int maxWorkers = runParallel ? (items.length > 0 ? items.length : 1) : 1;
+		string commit = plan.commit;
+		string treeHash = plan.treeHash;
+		string shortSha = commit.length >= 12 ? commit.substring(0, 12) : commit;
+		Map<string, PlannedJob> pending = {};
+		Vector<string> pendingOrder = [];
+		for item in items {
+			pending.put(item.job.name, item);
+			pendingOrder.push(item.job.name);
+		}
+
+		Map<string, int> completed = {};
+		Vector<string> failed = [];
+		Map<string, int> hostCpus = {};
+		Map<string, int> hostRam = {};
+		Map<string, int> hostActive = {};
+		Map<string, Vector<string>> hostLocks = {};
+		Vector<RunningJobHandle> activeHandles = [];
+
+		while (!pendingOrder.isEmpty() || !activeHandles.isEmpty()) {
+			// 1. Fail pending jobs whose dependency failed
+			Vector<string> nextPending = [];
+			for name in pendingOrder {
+				PlannedJob item = pending.get(name);
+				bool depFailed = false;
+				for dep in item.job.dependsOn {
+					if (completed.contains(dep) && completed.get(dep) != 0) {
+						depFailed = true;
+						break;
+					}
+				}
+				if (depFailed) {
+					pending.remove(name);
+					completed.put(name, 1);
+					failed.push(name);
+					Console.error(f"btrci: {item.job.name}: skipped because dependency failed");
+				} else {
+					nextPending.push(name);
+				}
+			}
+			pendingOrder = nextPending;
+
+			// 2. Launch eligible jobs respecting maxWorkers, host locks, and host CPU/RAM
+			bool launchedAny = false;
+			Vector<string> remainingAfterLaunch = [];
+			for name in pendingOrder {
+				if (activeHandles.length >= maxWorkers) {
+					remainingAfterLaunch.push(name);
+					continue;
+				}
+				PlannedJob item = pending.get(name);
+				DeviceNode? node = item.node;
+				DeviceNode? hostNode = item.hostNode;
+				if (node == null || hostNode == null) {
+					remainingAfterLaunch.push(name);
+					continue;
+				}
+
+				bool depsReady = true;
+				for dep in item.job.dependsOn {
+					if (pending.contains(dep)) { depsReady = false; break; }
+					for h in activeHandles {
+						if (h.item.job.name == dep) { depsReady = false; break; }
+					}
+					if (!depsReady) { break; }
+					if (completed.contains(dep) && completed.get(dep) != 0) { depsReady = false; break; }
+				}
+				if (!depsReady) {
+					remainingAfterLaunch.push(name);
+					continue;
+				}
+
+				string hname = hostNode.name;
+				Vector<string> heldLocks = hostLocks.contains(hname) ? hostLocks.get(hname) : [];
+				bool lockConflict = false;
+				for lk in item.job.locks {
+					if (heldLocks.contains(lk)) { lockConflict = true; break; }
+				}
+				if (lockConflict) {
+					remainingAfterLaunch.push(name);
+					continue;
+				}
+
+				int activeOnHost = hostActive.contains(hname) ? hostActive.get(hname) : 0;
+				int needCpus = item.job.resourceInt("cpus", 1);
+				int needRam = item.job.resourceInt("ram_gib", 1);
+				if (activeOnHost > 0) {
+					int usedCpus = hostCpus.contains(hname) ? hostCpus.get(hname) : 0;
+					int usedRam = hostRam.contains(hname) ? hostRam.get(hname) : 0;
+					if (usedCpus + needCpus > hostNode.cpus || usedRam + needRam > hostNode.ramGiB) {
+						remainingAfterLaunch.push(name);
+						continue;
+					}
+				}
+
+				// Launch!
+				pending.remove(name);
+				launchedAny = true;
+
+				var lease = InFlightLease(item.inputHash, item.job.capabilityProfile(), item.job.name);
+				LeaseResult lres = lease.acquireOrFollow();
+				if (lres.attached) {
+					int rc = lres.exitCode;
+					completed.put(name, rc);
+					if (rc != 0) {
+						JSONValue? earlier = store.forget(treeHash, item.job.name, item.inputHash);
+						Scheduler.retractIfPublished(gitRepo, earlier, preferredRemote, hname);
+						Console.log(f"btrci: {item.job.name} FAILED (exit {rc}); nothing recorded");
+						failed.push(name);
+					} else {
+						JSONValue entry = store.recordPass(commit, treeHash, item.job, item.resolvedPlatform, node.name, hname, 0, item.inputHash, item.inputsMode, item.attachments, syncNotes, "in-flight-lease");
+						int recSec = ReceiptStore.jsonInt(entry, "seconds", 0);
+						string firstSuffix = recSec != 0 ? f" (first run: {recSec} s)" : "";
+						Console.log(f"btrci: {item.job.name} passed in 0 s (attached); recorded for {shortSha}{firstSuffix}");
+					}
+					Console.flush();
+					continue;
+				}
+
+				Vector<SlotLease> crossProcLocks = [];
+				if (hostNode.isLocalHost() && !item.job.locks.isEmpty()) {
+					crossProcLocks = SlotLock.acquireAll(item.job.locks, locksDir);
+				}
+
+				hostActive.put(hname, activeOnHost + 1);
+				hostCpus.put(hname, (hostCpus.contains(hname) ? hostCpus.get(hname) : 0) + needCpus);
+				hostRam.put(hname, (hostRam.contains(hname) ? hostRam.get(hname) : 0) + needRam);
+				if (!hostLocks.contains(hname)) { hostLocks.put(hname, []); }
+				for lk in item.job.locks {
+					if (!hostLocks.get(hname).contains(lk)) { hostLocks.get(hname).push(lk); }
+				}
+
+				Console.log(f"btrci: {item.job.name} [{ExecutionPlan.formatRoute(item.path)}]: {item.job.run}");
+				Console.flush();
+
+				string archiveLog = logDir.isEmpty() ? "" : PathTools.join(logDir, f"{item.job.name}.log");
+				PreparedCommand prep = Executor.prepareCommand(gitRepo, graph, node, item.job, commit, item.attachments);
+				BackgroundProcess proc = Executor.startBackground(prep, lres.logPath);
+				int timeoutSec = Executor.jobTimeoutSeconds(item.job);
+				activeHandles.push(RunningJobHandle(item, proc, prep, lease, crossProcLocks, lres.logPath, archiveLog, timeoutSec));
+			}
+			pendingOrder = remainingAfterLaunch;
+
+			if (!pendingOrder.isEmpty() && activeHandles.isEmpty() && !launchedAny) {
+				throw f"btrci: scheduler deadlock; remaining jobs cannot satisfy locks or dependencies: {pendingOrder.join(", ")}";
+			}
+
+			// 3. Poll active handles, stream logs, and reap completed jobs
+			if (!activeHandles.isEmpty()) {
+				Vector<RunningJobHandle> stillRunning = [];
+				bool anyFinished = false;
+				for h in activeHandles {
+					h.logOffset = Executor.drainLogToConsole(h.logPath, h.logOffset);
+					ProcessStatus? status = h.process.tryWait();
+					bool hitTimeout = false;
+					if (status == null && h.timeoutSec > 0 && h.timer.elapsed() >= (double)h.timeoutSec) {
+						h.process.stop(1000);
+						string tmsg = "btrci: job timed out\n";
+						Console.writeError(tmsg);
+						FileSystem.appendText(h.logPath, tmsg);
+						h.timedOut = true;
+						hitTimeout = true;
+					}
+					if (status == null && !hitTimeout) {
+						stillRunning.push(h);
+						continue;
+					}
+
+					anyFinished = true;
+					h.logOffset = Executor.drainLogToConsole(h.logPath, h.logOffset);
+					int rc = h.timedOut ? 124 : h.process.code();
+					int seconds = (int)h.timer.elapsed();
+					Scheduler.writeArchiveLog(h.logPath, h.archiveLogPath);
+
+					h.prepared.cleanup();
+					h.lease.finish(rc);
+					SlotLock.closeAll(h.slotLeases);
+
+					DeviceNode? node = h.item.node;
+					DeviceNode? hostNode = h.item.hostNode;
+					string hname = hostNode != null ? hostNode.name : PlatformInfo.hostname();
+					string nodeName = node != null ? node.name : hname;
+
+					// Release host resources & locks
+					int prevAct = hostActive.contains(hname) ? hostActive.get(hname) : 1;
+					hostActive.put(hname, prevAct > 1 ? prevAct - 1 : 0);
+					int prevCpus = hostCpus.contains(hname) ? hostCpus.get(hname) : 0;
+					int relCpus = h.item.job.resourceInt("cpus", 1);
+					hostCpus.put(hname, prevCpus > relCpus ? prevCpus - relCpus : 0);
+					int prevRam = hostRam.contains(hname) ? hostRam.get(hname) : 0;
+					int relRam = h.item.job.resourceInt("ram_gib", 1);
+					hostRam.put(hname, prevRam > relRam ? prevRam - relRam : 0);
+					if (hostLocks.contains(hname)) {
+						Vector<string> kept = [];
+						for lk in hostLocks.get(hname) {
+							if (!h.item.job.locks.contains(lk)) { kept.push(lk); }
+						}
+						hostLocks.put(hname, kept);
+					}
+
+					bool localDirty = false;
+					if (node != null && node.isLocalHost()) {
+						if (gitRepo.head() != commit) {
+							Console.error(f"btrci: HEAD moved during {h.item.job.name}; nothing recorded");
+							rc = 1;
+						} else {
+							string left = gitRepo.statusPorcelain();
+							if (!left.isEmpty()) {
+								localDirty = true;
+								Console.error(f"btrci: {h.item.job.name} left the tree changed:\n{left}");
+							}
+						}
+					}
+
+					if (rc != 0) {
+						JSONValue? earlier = store.forget(treeHash, h.item.job.name, h.item.inputHash);
+						Scheduler.retractIfPublished(gitRepo, earlier, preferredRemote, hname);
+						Console.log(f"btrci: {h.item.job.name} FAILED (exit {rc}); nothing recorded");
+						completed.put(h.item.job.name, rc);
+						failed.push(h.item.job.name);
+					} else if (localDirty) {
+						Console.log(f"btrci: {h.item.job.name} passed but the tree is changed; nothing recorded");
+						completed.put(h.item.job.name, 1);
+						failed.push(h.item.job.name);
+					} else {
+						JSONValue entry = store.recordPass(commit, treeHash, h.item.job, h.item.resolvedPlatform, nodeName, hname, seconds, h.item.inputHash, h.item.inputsMode, h.item.attachments, syncNotes);
+						int recSec = ReceiptStore.jsonInt(entry, "seconds", seconds);
+						string firstSuffix = recSec != seconds ? f" (first run: {recSec} s)" : "";
+						Console.log(f"btrci: {h.item.job.name} passed in {seconds} s; recorded for {shortSha}{firstSuffix}");
+						completed.put(h.item.job.name, 0);
+					}
+					Console.flush();
+				}
+				activeHandles = stillRunning;
+				if (!anyFinished) {
+					Timer.sleepMillis(25);
+				}
+			}
+		}
+
+		return failed.isEmpty() ? 0 : 1;
+	}
+}

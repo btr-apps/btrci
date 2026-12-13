@@ -13,6 +13,9 @@ exports = [
 	"GitHubStatuses",
 	"WakeOnLan",
 	"HostWake",
+	"Executor",
+	"Scheduler",
+	"CLI",
 ]
 
 [[native.bindings]]

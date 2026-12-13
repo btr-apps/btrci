@@ -1,0 +1,421 @@
+//! Job executors for local host, SSH (ephemeral worktree from git bundle), Podman, BTRVM, and clean-clone jobs.
+
+import Library.System.FileSystem;
+import Library.System.FileSystem.FileSystemHandles;
+import Library.System.Platform;
+import Library.System.Process;
+import Library.System.Terminal.Console;
+
+import ./CacheResolver.btrc;
+import ./DeviceGraph.btrc;
+import ./GitRepo.btrc;
+import ./HostWake.btrc;
+import ./Manifest.btrc;
+import ./PlatformInfo.btrc;
+
+/// Prepared process invocation (and any temporary bundle directory to remove on exit).
+class PreparedCommand {
+	public string executable;
+	public Vector<string> args;
+	public string cwd;
+	public Vector<string> env;
+	public Vector<string> unsetEnv;
+	public string tempDir;
+	public string bundlePath;
+
+	public PreparedCommand(string executable, Vector<string> args, string cwd) {
+		self.executable = executable;
+		self.args = args;
+		self.cwd = cwd;
+		self.env = [];
+		self.unsetEnv = [];
+		self.tempDir = "";
+		self.bundlePath = "";
+	}
+
+	/// Removes any temporary bundle staging directory created for remote SSH execution.
+	public void cleanup() {
+		if (!self.tempDir.isEmpty() && FileSystem.isDir(self.tempDir)) {
+			FileSystem.removeRecursive(self.tempDir);
+			self.tempDir = "";
+		}
+	}
+}
+
+/// Completed execution metadata for a single job run.
+class ExecutionOutcome {
+	public int exitCode;
+	public int seconds;
+	public string hostName;
+	public string nodeName;
+
+	public ExecutionOutcome(int exitCode, int seconds, string hostName, string nodeName) {
+		self.exitCode = exitCode;
+		self.seconds = seconds;
+		self.hostName = hostName;
+		self.nodeName = nodeName;
+	}
+}
+
+/// Builds and executes local, SSH, Podman, BTRVM, and clean-clone CI jobs.
+class Executor {
+	class int jobTimeoutSeconds(JobSpec job) {
+		int mins = job.resourceInt("timeout_min", 0);
+		return mins > 0 ? mins * 60 : 0;
+	}
+
+	/// Builds `podman run --rm ...` argv with workspace, node bind mounts, and selected caches.
+	class Vector<string> buildPodmanArgv(DeviceNode node, JobSpec job, string workdir, CacheAttachments attachments, string podmanBin = "") {
+		string bin = podmanBin;
+		if (bin.isEmpty()) {
+			bin = Environment.get("BTRCI_PODMAN_BIN", "podman").trim();
+			if (bin.isEmpty()) { bin = "podman"; }
+		}
+		Vector<string> argv = [bin, "run", "--rm"];
+		for extra in node.extraArgs { argv.push(extra); }
+		argv.push("-v");
+		argv.push(f"{workdir}:/workspace");
+		argv.push("-w");
+		argv.push("/workspace");
+		for mount in node.bindMounts {
+			argv.push("-v");
+			argv.push(mount);
+		}
+		for cacheMount in attachments.podmanMounts {
+			argv.push("-v");
+			argv.push(cacheMount);
+		}
+		for assignment in attachments.envAssignments() {
+			argv.push("-e");
+			argv.push(assignment);
+		}
+		Vector<string> sortedAllow = job.envAllowlist.sorted();
+		for key in sortedAllow {
+			if (!attachments.env.contains(key) && Environment.has(key)) {
+				argv.push("-e");
+				argv.push(f"{key}={Environment.get(key, "")}");
+			}
+		}
+		argv.push(node.image);
+		argv.push(node.containerShell.isEmpty() ? "sh" : node.containerShell);
+		argv.push("-c");
+		argv.push(job.run);
+		return argv;
+	}
+
+	/// Builds `btrvm run-ephemeral` argv with checkpoint, guest shell, and cache shares.
+	class Vector<string> buildBtrvmArgv(DeviceNode node, JobSpec job, string workdir, CacheAttachments attachments, string btrvmBin = "") {
+		string bin = btrvmBin;
+		if (bin.isEmpty()) {
+			bin = Environment.get("BTRCI_BTRVM_BIN", "btrvm").trim();
+			if (bin.isEmpty()) { bin = "btrvm"; }
+		}
+		string checkpoint = !job.checkpoint.isEmpty() ? job.checkpoint : node.checkpoint;
+		string guestShell = !job.guestShell.isEmpty() ? job.guestShell : (!node.guestShell.isEmpty() ? node.guestShell : "sh");
+		int timeoutSec = Executor.jobTimeoutSeconds(job);
+		if (timeoutSec <= 0) { timeoutSec = 1800; }
+
+		Vector<string> argv = [bin, "run-ephemeral", node.vmDir];
+		if (!checkpoint.isEmpty()) {
+			argv.push("--checkpoint");
+			argv.push(checkpoint);
+		}
+		argv.push("--guest-shell");
+		argv.push(guestShell);
+		argv.push("--timeout");
+		argv.push(f"{timeoutSec}");
+		argv.push("--share");
+		argv.push(f"workspace:{workdir}:rw");
+		for share in attachments.btrvmShares {
+			argv.push("--share");
+			argv.push(share);
+		}
+		for assignment in attachments.envAssignments() {
+			argv.push("--env");
+			argv.push(assignment);
+		}
+		Vector<string> sortedAllow = job.envAllowlist.sorted();
+		for key in sortedAllow {
+			if (!attachments.env.contains(key) && Environment.has(key)) {
+				argv.push("--env");
+				argv.push(f"{key}={Environment.get(key, "")}");
+			}
+		}
+		argv.push("--");
+		argv.push(job.run);
+		return argv;
+	}
+
+	/// Builds the remote POSIX shell script unpacking a streamed git bundle into an ephemeral worktree.
+	class string buildRemoteScript(string workRoot, string runId, string innerCommand, CacheAttachments attachments, Map<string, string> allowlistedEnv) {
+		Vector<string> unsetLines = [];
+		for varName in attachments.unsetEnv {
+			unsetLines.push(f"unset {ShellWords.quote(varName)}");
+		}
+
+		Map<string, string> merged = {};
+		for k, v in allowlistedEnv { merged.put(k, v); }
+		for k, v in attachments.env { merged.put(k, v); }
+		Vector<string> exportKeys = [];
+		for k, _ in merged { exportKeys.push(k); }
+		exportKeys.sort();
+		Vector<string> exportLines = [];
+		for k in exportKeys {
+			exportLines.push(f"export {k}={ShellWords.quote(merged.get(k))}");
+		}
+
+		string workRootExpr = workRoot.startsWith("~/") ? f"\"$HOME/{workRoot.substring(2, workRoot.length)}\"" : ShellWords.quote(workRoot);
+
+		Vector<string> lines = [
+			"set -eu",
+			f"WORK_ROOT={workRootExpr}",
+			"mkdir -p \"$WORK_ROOT\"",
+			f"RUN_DIR=\"$WORK_ROOT/run-{runId}\"",
+			"BUNDLE=\"$RUN_DIR.bundle\"",
+			"cleanup() { rm -rf \"$RUN_DIR\" \"$BUNDLE\"; }",
+			"trap cleanup EXIT INT TERM",
+			"cat > \"$BUNDLE\"",
+			"mkdir -p \"$RUN_DIR\"",
+			"git init -q \"$RUN_DIR\"",
+			"git -C \"$RUN_DIR\" fetch -q \"$BUNDLE\" HEAD",
+			"git -C \"$RUN_DIR\" checkout -q FETCH_HEAD",
+			"cd \"$RUN_DIR\""
+		];
+		for u in unsetLines { lines.push(u); }
+		for e in exportLines { lines.push(e); }
+		lines.push("rc=0");
+		lines.push(f"{innerCommand} || rc=$?");
+		lines.push("exit \"$rc\"");
+		return lines.join("\n");
+	}
+
+	/// Prepares the exact process command (creating a temp git bundle for remote SSH nodes).
+	class PreparedCommand prepareCommand(GitRepo gitRepo, DeviceGraph graph, DeviceNode node, JobSpec job, string commit, CacheAttachments attachments) {
+		DeviceNode hostNode = graph.hostFor(node.name);
+		string repoRoot = gitRepo.root();
+
+		if (hostNode.isLocalHost()) {
+			if (node.kind == "podman") {
+				Vector<string> argv = Executor.buildPodmanArgv(node, job, repoRoot, attachments);
+				Vector<string> args = [];
+				for (int i = 1; i < argv.length; i++) { args.push(argv.get(i)); }
+				var prep = PreparedCommand(argv.get(0), args, repoRoot);
+				prep.env = attachments.envAssignments();
+				prep.unsetEnv = attachments.unsetEnv;
+				return prep;
+			}
+			if (node.kind == "btrvm") {
+				Vector<string> argv = Executor.buildBtrvmArgv(node, job, repoRoot, attachments);
+				Vector<string> args = [];
+				for (int i = 1; i < argv.length; i++) { args.push(argv.get(i)); }
+				var prep = PreparedCommand(argv.get(0), args, repoRoot);
+				prep.env = attachments.envAssignments();
+				prep.unsetEnv = attachments.unsetEnv;
+				return prep;
+			}
+			var prep = PreparedCommand("sh", ["-c", job.run], repoRoot);
+			prep.env = attachments.envAssignments();
+			prep.unsetEnv = attachments.unsetEnv;
+			return prep;
+		}
+
+		// Remote execution over SSH: stream clean git bundle into ephemeral worktree on `hostNode`.
+		Vector<DeviceNode> sshHops = graph.sshHops(node.name);
+		Vector<DeviceNode> jumpHosts = [];
+		for (int i = 0; i + 1 < sshHops.length; i++) {
+			jumpHosts.push(sshHops.get(i));
+		}
+
+		Map<string, string> allowlisted = {};
+		for key in job.envAllowlist {
+			if (Environment.has(key)) {
+				allowlisted.put(key, Environment.get(key, ""));
+			}
+		}
+
+		string innerCmd = job.run;
+		if (node.kind == "podman") {
+			Vector<string> argv = Executor.buildPodmanArgv(node, job, "__BTRCI_WORKDIR__", attachments);
+			Vector<string> quoted = [];
+			for part in argv {
+				if (part == "__BTRCI_WORKDIR__:/workspace") {
+					quoted.push("\"$RUN_DIR:/workspace\"");
+				} else {
+					quoted.push(ShellWords.quote(part));
+				}
+			}
+			innerCmd = quoted.join(" ");
+		} else if (node.kind == "btrvm") {
+			Vector<string> argv = Executor.buildBtrvmArgv(node, job, "__BTRCI_WORKDIR__", attachments);
+			Vector<string> quoted = [];
+			for part in argv {
+				if (part == "workspace:__BTRCI_WORKDIR__:rw") {
+					quoted.push("\"workspace:$RUN_DIR:rw\"");
+				} else {
+					quoted.push(ShellWords.quote(part));
+				}
+			}
+			innerCmd = quoted.join(" ");
+		}
+
+		string shortSha = commit.length >= 12 ? commit.substring(0, 12) : commit;
+		string runId = f"{shortSha}-{Platform.pid()}-{DateTime.nowUtc().toUnix()}";
+		string remoteScript = Executor.buildRemoteScript(hostNode.workRoot, runId, innerCmd, attachments, allowlisted);
+		string tmpDir = FileSystem.tempDir("btrci-bundle-");
+		string bundlePath = PathTools.join(tmpDir, f"{shortSha}.bundle");
+		gitRepo.createBundle(commit, bundlePath);
+		Vector<string> sshArgv = HostWake.sshCommandPrefix(hostNode, jumpHosts);
+		sshArgv.push(f"sh -c {ShellWords.quote(remoteScript)}");
+		Vector<string> sshArgs = [];
+		for (int i = 1; i < sshArgv.length; i++) { sshArgs.push(sshArgv.get(i)); }
+		var prep = PreparedCommand(sshArgv.get(0), sshArgs, repoRoot);
+		prep.tempDir = tmpDir;
+		prep.bundlePath = bundlePath;
+		return prep;
+	}
+
+	/// Starts `prepared` as a `BackgroundProcess`, redirecting combined stdout+stderr to `logPath`
+	/// (and wiring `bundlePath` to stdin when present).
+	class BackgroundProcess startBackground(PreparedCommand prepared, string logPath) {
+		string logParent = PathTools.dirname(logPath);
+		if (!logParent.isEmpty() && !FileSystem.isDir(logParent)) {
+			FileSystem.mkdirp(logParent, 0o755);
+		}
+		if (!FileSystem.isFile(logPath)) {
+			FileSystem.writeText(logPath, "");
+		}
+
+		string quotedLog = ShellWords.quote(logPath);
+		string wrapper = prepared.bundlePath.isEmpty() ? f"exec \"$@\" >> {quotedLog} 2>&1" : f"exec \"$@\" < {ShellWords.quote(prepared.bundlePath)} >> {quotedLog} 2>&1";
+		Vector<string> shArgs = ["-c", wrapper, "_", prepared.executable];
+		for a in prepared.args { shArgs.push(a); }
+
+		return Process.start("sh", shArgs, environment=prepared.env, unsetEnvironment=prepared.unsetEnv, cwd=prepared.cwd, stdout=COMMAND_OUTPUT_SUPPRESS, stderr=COMMAND_OUTPUT_SUPPRESS, stdinMode=CHILD_STDIN_NULL, killOnDrop=true);
+	}
+
+	/// Drains newly appended text from `logPath` starting at byte `offset` to stdout and returns new offset.
+	class int drainLogToConsole(string logPath, int offset) {
+		if (logPath.isEmpty() || !FileSystem.isFile(logPath)) { return offset; }
+		string content = FileSystem.readText(logPath);
+		if (content.length > offset) {
+			Console.write(content.substring(offset, content.length));
+			Console.flush();
+			return content.length;
+		}
+		return offset;
+	}
+
+	/// Executes `job` on `node` synchronously, streaming live output to Console and optional `logPath`.
+	class ExecutionOutcome executeOnNode(GitRepo gitRepo, DeviceGraph graph, DeviceNode node, JobSpec job, string commit, CacheAttachments attachments, string logPath = "") {
+		var timer = Timer();
+		timer.start();
+		DeviceNode hostNode = graph.hostFor(node.name);
+		PreparedCommand prepared = Executor.prepareCommand(gitRepo, graph, node, job, commit, attachments);
+		int timeoutSec = Executor.jobTimeoutSeconds(job);
+		string effectiveLog = logPath;
+		string tempLogDir = "";
+		if (effectiveLog.isEmpty()) {
+			tempLogDir = FileSystem.tempDir("btrci-runlog-");
+			effectiveLog = PathTools.join(tempLogDir, "job.log");
+		}
+
+		int exitCode = 1;
+		try {
+			BackgroundProcess proc = Executor.startBackground(prepared, effectiveLog);
+			int offset = 0;
+			long long deadline = timeoutSec > 0 ? MonotonicClock.deadlineAfter((long long)timeoutSec * 1000LL) : 0LL;
+			while (true) {
+				offset = Executor.drainLogToConsole(effectiveLog, offset);
+				ProcessStatus? status = proc.tryWait();
+				if (status != null) {
+					offset = Executor.drainLogToConsole(effectiveLog, offset);
+					exitCode = proc.code();
+					break;
+				}
+				if (timeoutSec > 0 && !MonotonicClock.before(deadline)) {
+					proc.stop(1000);
+					string msg = "btrci: job timed out\n";
+					Console.writeError(msg);
+					FileSystem.appendText(effectiveLog, msg);
+					exitCode = 124;
+					break;
+				}
+				Timer.sleepMillis(25);
+			}
+		} finally {
+			prepared.cleanup();
+			if (!tempLogDir.isEmpty() && FileSystem.isDir(tempLogDir)) {
+				FileSystem.removeRecursive(tempLogDir);
+			}
+		}
+
+		return ExecutionOutcome(exitCode, (int)timer.elapsed(), hostNode.name, node.name);
+	}
+
+	/// Absorbs `.github/ci/btrci-job.sh`: runs CI steps in an isolated clean clone of `HEAD`.
+	class int runCleanCloneJob(GitRepo gitRepo, Vector<string> envAssignments, Vector<string> steps, string cacheDir = "", bool keepOnFail = true, string logPath = "") {
+		if (steps.isEmpty()) {
+			throw "btrci: job requires at least one step after '--'";
+		}
+		string root = gitRepo.root();
+		string commit = gitRepo.head();
+		string shortSha = commit.length >= 12 ? commit.substring(0, 12) : commit;
+		string baseCache = cacheDir.isEmpty() ? PathTools.join(PlatformInfo.defaultCacheRoot(), "jobs") : PlatformInfo.expandUser(cacheDir);
+		FileSystem.mkdirp(baseCache, 0o755);
+		string workDir = PathTools.join(baseCache, f"{shortSha}.{Platform.pid()}.{DateTime.nowUtc().toUnix()}");
+		string workspace = PathTools.join(workDir, "workspace");
+		string runnerTemp = PathTools.join(workDir, "temp");
+		FileSystem.mkdirp(workDir, 0o755);
+		FileSystem.mkdirp(runnerTemp, 0o755);
+
+		// Copied objects, not hard links: step chmods or container UIDs never reach the checkout.
+		Process.run("git", ["clone", "--quiet", "--no-hardlinks", "--no-checkout", root, workspace], check=true, stdinMode=CHILD_STDIN_NULL);
+		Process.run("git", ["-C", workspace, "checkout", "--quiet", "--detach", commit], check=true, stdinMode=CHILD_STDIN_NULL);
+
+		Vector<string> stepEnv = [
+			"CI=true",
+			f"GITHUB_WORKSPACE={workspace}",
+			f"GITHUB_SHA={commit}",
+			f"RUNNER_TEMP={runnerTemp}"
+		];
+		for item in envAssignments {
+			stepEnv.push(item);
+		}
+
+		int exitCode = 0;
+		for step in steps {
+			Console.log(f"+ {step}");
+			Console.flush();
+			if (!logPath.isEmpty()) {
+				FileSystem.appendText(logPath, f"+ {step}\n");
+				string wrapper = f"bash -e -c \"$1\" >> {ShellWords.quote(logPath)} 2>&1";
+				BackgroundProcess proc = Process.start("sh", ["-c", wrapper, "_", step], environment=stepEnv, cwd=workspace, stdout=COMMAND_OUTPUT_SUPPRESS, stderr=COMMAND_OUTPUT_SUPPRESS, stdinMode=CHILD_STDIN_NULL, killOnDrop=true);
+				int offset = FileSystem.isFile(logPath) ? FileSystem.readText(logPath).length : 0;
+				while (true) {
+					offset = Executor.drainLogToConsole(logPath, offset);
+					ProcessStatus? status = proc.tryWait();
+					if (status != null) {
+						offset = Executor.drainLogToConsole(logPath, offset);
+						exitCode = proc.code();
+						break;
+					}
+					Timer.sleepMillis(25);
+				}
+			} else {
+				ExecResult res = Process.run("bash", ["-e", "-c", step], cwd=workspace, environment=stepEnv, stdout=COMMAND_OUTPUT_STREAM, stderr=COMMAND_OUTPUT_STREAM, stdinMode=CHILD_STDIN_NULL);
+				exitCode = res.code;
+			}
+			if (exitCode != 0) { break; }
+		}
+
+		if (exitCode == 0 || !keepOnFail) {
+			if (FileSystem.removeRecursive(workDir) != 0 && Platform.isLinux()) {
+				Process.run("podman", ["unshare", "rm", "-rf", workDir], stdinMode=CHILD_STDIN_NULL);
+			}
+		} else {
+			Console.error(f"btrci: job failed (exit {exitCode}); workspace kept at {workDir}");
+			Console.error(f"btrci: remove with: rm -rf {ShellWords.quote(workDir)}");
+		}
+		return exitCode;
+	}
+}

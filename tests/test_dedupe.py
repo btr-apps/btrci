@@ -5,14 +5,13 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Any
 
 from btrci.dedupe import InFlightLease
 from btrci.git_ops import current_os_arch, current_platform
-from conftest import CLI_ENTRYPOINT, git
+from conftest import cli_command, git
 
 
 def _init_fleet_repo(
@@ -310,7 +309,7 @@ requires = {{ os = "{os_name}", arch = "{arch}", isolation = "bare-metal" }}
     git(work, "add", ".github", env=env)
     git(work, "commit", "-qm", "lease test", env=env)
 
-    cmd = [sys.executable, "-P", str(CLI_ENTRYPOINT), "run", "longjob"]
+    cmd = cli_command("run", "longjob")
     p1 = subprocess.Popen(
         cmd, cwd=str(work), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
     )

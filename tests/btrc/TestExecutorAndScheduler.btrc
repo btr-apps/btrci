@@ -1,0 +1,164 @@
+//! Integration tests for `Executor` (Podman, BTRVM, SSH git bundle, clean-clone `job`) and `Scheduler` (DAG, locks, logs).
+
+import Library.System.FileSystem;
+import Library.System.Platform;
+import Library.Testing;
+
+import btrci.CacheResolver;
+import btrci.DeviceGraph;
+import btrci.Executor;
+import btrci.GitRepo;
+import btrci.Manifest;
+import btrci.PlatformInfo;
+import btrci.ReceiptStore;
+import btrci.Scheduler;
+
+void initRepo(GitRepo repo) {
+	repo.run(["init", "-q", "-b", "main"]);
+	repo.run(["config", "user.name", "tester"]);
+	repo.run(["config", "user.email", "tester@example.invalid"]);
+	repo.run(["config", "commit.gpgsign", "false"]);
+}
+
+void testPodmanAndBtrvmArgvFormatting() {
+	var dir = TestDir("btrci-argv-");
+	var manifest = Manifest(2, dir.join("fleet.toml"), "btr-apps/demo", "schiffy91");
+	var cache = CacheSpec("btrcc");
+	cache.scope = "shared-rw";
+	cache.path = "/srv/btrcc";
+	cache.mount = "/cache/btrcc";
+	cache.env = "BTRC_TEST_COMPILER_CACHE";
+	manifest.caches.put("btrcc", cache);
+	manifest.cacheOrder.push("btrcc");
+
+	var host = DeviceNode("host0", "host");
+	var pod = DeviceNode("pod0", "podman");
+	pod.parent = "host0";
+	pod.image = "btrc-devcontainer:latest";
+	pod.extraArgs = ["--init"];
+	pod.bindMounts = ["/opt/tools:/opt/tools:ro"];
+
+	var vm = DeviceNode("win0", "btrvm");
+	vm.parent = "host0";
+	vm.vmDir = "/vms/win11";
+	vm.checkpoint = "win11-ready";
+	vm.guestShell = "pwsh";
+	vm.sharedCaches = ["btrcc"];
+
+	var job = JobSpec("unit", "btrc-build test");
+	Map<string, string> emptyTree = {};
+
+	CacheAttachments podAtt = CacheResolver.resolve(manifest, job, host, pod, CacheResolver.parseSelection(), emptyTree);
+	Vector<string> podArgv = Executor.buildPodmanArgv(pod, job, "/work", podAtt, "/fake/podman");
+	Expect.strEq(podArgv.get(0), "/fake/podman", "podman binary");
+	Expect.isTrue(podArgv.contains("--init"), "extra args included");
+	Expect.isTrue(podArgv.contains("/work:/workspace"), "workspace mounted");
+	Expect.isTrue(podArgv.contains("/srv/btrcc:/cache/btrcc:rw"), "cache mounted");
+	Expect.isTrue(podArgv.contains("BTRC_TEST_COMPILER_CACHE=/cache/btrcc"), "cache env set");
+
+	CacheAttachments vmAtt = CacheResolver.resolve(manifest, job, host, vm, CacheResolver.parseSelection(), emptyTree);
+	Vector<string> vmArgv = Executor.buildBtrvmArgv(vm, job, "/work", vmAtt, "/fake/btrvm");
+	Expect.strEq(vmArgv.get(0), "/fake/btrvm", "btrvm binary");
+	Expect.strEq(vmArgv.get(1), "run-ephemeral", "run-ephemeral subcommand");
+	Expect.isTrue(vmArgv.contains("win11-ready"), "checkpoint included");
+	Expect.isTrue(vmArgv.contains("pwsh"), "pwsh guest shell");
+	Expect.isTrue(vmArgv.contains("workspace:/work:rw"), "workspace shared");
+	Expect.isTrue(vmArgv.contains("btrcc:/srv/btrcc:rw"), "cache shared");
+}
+
+void testSshBundleExecutorAndCleanCloneJob() {
+	var dir = TestDir("btrci-exec-");
+	string workDir = dir.mkdir("work");
+	string remoteHome = dir.mkdir("remote-home");
+	string remoteWorkRoot = dir.mkdir("remote-home/ephemeral-work");
+	string marker = dir.join("remote-ran.txt");
+
+	// Fake SSH that executes the last arg (`sh -c ...`) inside remoteHome with stdin preserved
+	string fakeSsh = dir.writeFile("fake-ssh", "#!/bin/sh\n" + "for last; do :; done\n" + f"HOME={ShellWords.quote(remoteHome)} exec sh -c \"$last\"\n", 0o755);
+	FileSystem.chmod(fakeSsh, 0o755);
+
+	var repo = GitRepo(workDir);
+	initRepo(repo);
+	dir.writeFile("work/payload.txt", "commit-payload-42\n");
+	dir.writeFile("work/.github/ci/fleet.toml", "schema = 2\nrepo = \"btr-apps/demo\"\n\n" + "[jobs.remote-check]\n" + f"run = \"cat payload.txt > {marker}; pwd >> {marker}\"\n" + "requires = { os = \"linux\", arch = \"x86_64\", isolation = \"bare-metal\" }\n");
+	repo.run(["add", "."]);
+	repo.run(["commit", "-qm", "ssh payload"]);
+
+	string devicesPath = dir.writeFile("devices.toml", "local_node = \"mbp21\"\n\n" + "[nodes.mbp21]\nkind = \"host\"\ntransport = \"local\"\n\n" + "[nodes.FRACTAL-NORTH]\nkind = \"host\"\ntransport = \"ssh://agent@192.168.50.67\"\n" + f"work_root = \"{remoteWorkRoot}\"\n" + "capabilities = { os = [\"linux\"], arch = [\"x86_64\"], isolation = [\"bare-metal\"] }\n");
+
+	DeviceGraph graph = DeviceGraphLoader.loadToml(devicesPath);
+	Manifest manifest = ManifestLoader.discover(workDir);
+	DeviceNode node = graph.nodes.get("FRACTAL-NORTH");
+	JobSpec job = manifest.jobs.get("remote-check");
+	Map<string, string> emptyTree = {};
+	CacheAttachments att = CacheResolver.resolve(manifest, job, node, node, CacheResolver.parseSelection(), emptyTree);
+
+	string oldSsh = Environment.get("BTRCI_SSH_BIN", "");
+	Environment.set("BTRCI_SSH_BIN", fakeSsh, true);
+	try {
+		ExecutionOutcome out = Executor.executeOnNode(repo, graph, node, job, repo.head(), att);
+		Expect.intEq((long long)out.exitCode, 0LL, "remote SSH job exited 0");
+		Vector<string> lines = Strings.split(FileSystem.readText(marker).trim(), "\n");
+		Expect.strEq(lines.get(0), "commit-payload-42", "bundle checked out exact payload");
+		Expect.contains(lines.get(1), remoteWorkRoot, "ran inside ephemeral work_root");
+		Expect.intEq((long long)FileSystem.listDir(remoteWorkRoot).length, 0LL, "ephemeral worktree cleaned up");
+	} finally {
+		if (oldSsh.isEmpty()) { Environment.unset("BTRCI_SSH_BIN"); }
+		else { Environment.set("BTRCI_SSH_BIN", oldSsh, true); }
+	}
+
+	// Clean-clone `btrci job` test (absorbs btrci-job.sh)
+	string jobOut = dir.join("job-out.txt");
+	string jobLog = dir.join("job.log");
+	string jobCache = dir.mkdir("job-cache");
+	int jobRc = Executor.runCleanCloneJob(
+		repo,
+		["CUSTOM_TAG=hello"],
+		[
+		f"printf '%s|%s|%s\\n' \"$CI\" \"$CUSTOM_TAG\" \"$GITHUB_SHA\" > {ShellWords.quote(jobOut)}",
+		"touch stray-in-clone"
+	],
+		jobCache,
+		true,
+		jobLog
+	);
+	Expect.intEq((long long)jobRc, 0LL, "clean-clone job passed");
+	Expect.strEq(FileSystem.readText(jobOut).trim(), f"true|hello|{repo.head()}", "CI/env/SHA set inside clone");
+	Expect.isTrue(repo.isClean(), "stray file in clone did not dirty source checkout");
+	Expect.intEq((long long)FileSystem.listDir(jobCache).length, 0LL, "passing clone removed");
+}
+
+void testParallelSchedulerRespectsLocksAndDependsOn() {
+	var dir = TestDir("btrci-sched-");
+	string workDir = dir.mkdir("work");
+	string receiptsDir = dir.mkdir("receipts");
+	string locksDir = dir.mkdir("locks");
+	string logsDir = dir.mkdir("logs");
+	string traceFile = dir.join("lock-trace.log");
+
+	string osName = PlatformInfo.currentOs();
+	string arch = PlatformInfo.currentArch();
+
+	var repo = GitRepo(workDir);
+	initRepo(repo);
+	dir.writeFile("work/.github/ci/fleet.toml", "schema = 2\nrepo = \"btr-apps/demo\"\n\n" + "[jobs.gpu-a]\n" + f"run = \"echo start-a >> {traceFile}; sleep 0.2; echo end-a >> {traceFile}\"\n" + f"requires = {{ os = \"{osName}\", arch = \"{arch}\", isolation = \"bare-metal\" }}\n" + "locks = [\"gpu:nvidia\"]\n\n" + "[jobs.gpu-b]\n" + f"run = \"echo start-b >> {traceFile}; sleep 0.2; echo end-b >> {traceFile}\"\n" + f"requires = {{ os = \"{osName}\", arch = \"{arch}\", isolation = \"bare-metal\" }}\n" + "locks = [\"gpu:nvidia\"]\n\n" + "[jobs.after-both]\n" + f"run = \"echo after >> {traceFile}\"\n" + f"requires = {{ os = \"{osName}\", arch = \"{arch}\", isolation = \"bare-metal\" }}\n" + "depends_on = [\"gpu-a\", \"gpu-b\"]\n");
+	repo.run(["add", "."]);
+	repo.run(["commit", "-qm", "dag"]);
+
+	Manifest manifest = ManifestLoader.discover(workDir);
+	DeviceGraph graph = DeviceGraphLoader.defaultLocal();
+	var store = ReceiptStore(repo, receiptsDir);
+	ExecutionPlan plan = Scheduler.buildPlan(repo, manifest, graph, store, CacheResolver.parseSelection());
+
+	int rc = Scheduler.executePlan(repo, manifest, graph, store, plan, true, false, true, false, "", false, logsDir, locksDir);
+	Expect.intEq((long long)rc, 0LL, "parallel DAG run passed");
+
+	Vector<string> lines = Strings.split(FileSystem.readText(traceFile).trim(), "\n");
+	Expect.intEq((long long)lines.length, 5LL, "all 3 jobs traced");
+	string firstTag = lines.get(0) == "start-a" ? "a" : "b";
+	Expect.strEq(lines.get(1), f"end-{firstTag}", "gpu:nvidia jobs never overlapped");
+	Expect.strEq(lines.get(4), "after", "depends_on job ran last");
+	Expect.isTrue(FileSystem.isFile(PathTools.join(logsDir, "after-both.log")), "per-job log archived");
+}
+
+int main() { return TestSuite("ExecutorAndScheduler").add("podman and btrvm argv formatting", testPodmanAndBtrvmArgvFormatting).add("SSH bundle executor and clean-clone job", testSshBundleExecutorAndCleanCloneJob).add("parallel scheduler respects locks and depends_on", testParallelSchedulerRespectsLocksAndDependsOn).run(); }

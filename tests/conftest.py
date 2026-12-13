@@ -65,6 +65,13 @@ def isolated_env(tmp_path: Path) -> dict[str, str]:
     return env
 
 
+def cli_command(*args: str) -> list[str]:
+    override = os.environ.get("BTRCI_BIN", "").strip()
+    if override:
+        return [override, *args]
+    return [sys.executable, "-P", str(CLI_ENTRYPOINT), *args]
+
+
 @pytest.fixture
 def run_cli(isolated_env: dict[str, str]):
     def _run(
@@ -78,7 +85,7 @@ def run_cli(isolated_env: dict[str, str]):
         if extra_env:
             env.update(extra_env)
         proc = subprocess.run(
-            [sys.executable, "-P", str(CLI_ENTRYPOINT), *args],
+            cli_command(*args),
             cwd=str(cwd),
             env=env,
             capture_output=True,

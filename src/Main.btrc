@@ -1,0 +1,5 @@
+//! Native `btrci` command-line entrypoint.
+
+import ./CLI.btrc;
+
+int main(Vector<string> arguments) { return BtrciCLI().run(arguments); }

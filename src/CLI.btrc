@@ -1,0 +1,486 @@
+//! Command-line interface for `btrci`.
+
+import Library.System.CLI;
+import Library.System.FileSystem;
+import Library.System.Platform;
+import Library.System.Terminal.Console;
+
+import ./CacheResolver.btrc;
+import ./DeviceGraph.btrc;
+import ./Executor.btrc;
+import ./GitHubStatuses.btrc;
+import ./GitRepo.btrc;
+import ./HostWake.btrc;
+import ./Manifest.btrc;
+import ./PlatformInfo.btrc;
+import ./ReceiptStore.btrc;
+import ./Scheduler.btrc;
+import ./SlotLock.btrc;
+
+/// Parses CLI arguments and dispatches `btrci` subcommands.
+class BtrciCLI {
+	public BtrciCLI() {}
+
+	class string usageText() { return "btrci: let local, remote, container, and VM test passes stand in for CI.\n\n" + "  btrci plan [--target ...] [--cache ...] [--json] [JOB...]\n" + "      show resolved device-graph DAG, dedupe hits, wake hops, targets, and cache mounts\n" + "  btrci wake <node> [--devices PATH] [--timeout SEC] [--unlock-session]\n" + "      wake a remote host via SSH probe, UDP WoL / power hook, and detect initrd LUKS\n" + "  btrci run [--parallel] [--wake] [--cache ...] [--no-cache] [--target ...] [--remote NAME] [--log-dir DIR] [JOB...]\n" + "      execute jobs on a clean tree across local, SSH, Podman, and BTRVM nodes; record passes\n" + "  btrci status [--json]\n" + "      show local and cross-device receipts recorded for HEAD, and publication state\n" + "  btrci publish [--remote NAME]\n" + "      post recorded passes to GitHub as local/<platform>/<job> commit statuses\n" + "  btrci push [--remote NAME] [GIT_PUSH_ARGS...]\n" + "      push holding ref refs/btrci/<sha>, publish all statuses, then run git push\n" + "  btrci lock <name> [--slots N] [--dir DIR] [--no-wait] [--timeout-ms MS] -- <cmd...>\n" + "      run a command holding a named exclusive lock or N-slot semaphore\n" + "  btrci job [NAME=value ...] [--cache-dir DIR] [--no-keep-on-fail] [--log PATH] -- <step> [<step>...]\n" + "      run CI steps in a clean ephemeral clone of HEAD\n\n" + "Manifests: .github/ci/fleet.toml (schema 2), .github/ci/local.json, or ci/local.json.\n" + "Devices:   --devices PATH, $BTRCI_DEVICES, ~/.config/btrci/devices.toml, or /etc/btrci/devices.toml.\n" + "Caches:    --cache default | --cache name1,name2 | --no-cache (or --cache none)."; }
+
+	class Vector<string> splitCsvValues(Vector<string> rawValues) {
+		Vector<string> result = [];
+		for raw in rawValues {
+			for part in Strings.split(raw, ",") {
+				string cleaned = part.trim();
+				if (!cleaned.isEmpty() && !result.contains(cleaned)) {
+					result.push(cleaned);
+				}
+			}
+		}
+		return result;
+	}
+
+	class int parseIntOption(string flag, string raw) {
+		string trimmed = raw.trim();
+		if (trimmed.isEmpty()) {
+			throw f"btrci: {flag} requires an integer";
+		}
+		for ch in trimmed {
+			if (!Strings.isDigit(ch)) {
+				throw f"btrci: {flag} requires a non-negative integer, got '{raw}'";
+			}
+		}
+		return Strings.toInt(trimmed);
+	}
+
+	class int parseDurationMillis(string flag, string raw) {
+		string trimmed = raw.trim();
+		if (trimmed.isEmpty()) {
+			throw f"btrci: {flag} requires a number of seconds";
+		}
+		int dot = trimmed.indexOf(".");
+		if (dot < 0) {
+			return BtrciCLI.parseIntOption(flag, trimmed) * 1000;
+		}
+		string wholeStr = trimmed.substring(0, dot);
+		string fracStr = trimmed.substring(dot + 1, trimmed.length);
+		int whole = wholeStr.isEmpty() ? 0 : BtrciCLI.parseIntOption(flag, wholeStr);
+		int fracMs = 0;
+		int scale = 100;
+		for ch in fracStr {
+			if (!Strings.isDigit(ch)) {
+				throw f"btrci: {flag} requires a number, got '{raw}'";
+			}
+			if (scale >= 1) {
+				fracMs = fracMs + (int)(ch - '0') * scale;
+				scale = scale / 10;
+			}
+		}
+		return whole * 1000 + fracMs;
+	}
+
+	private int cmdPlan(Vector<string> args) {
+		CLISpec spec = CLISpec("btrci plan", "Show resolved device-graph DAG, dedupe hits, wake hops, targets, and cache mounts");
+		spec.option("--manifest", "PATH", "Explicit manifest path");
+		spec.option("--devices", "PATH", "Explicit devices.toml path (or 'none')");
+		spec.option("--target", "TARGET", "Filter execution targets (repeatable/comma-separated)");
+		spec.option("--cache", "NAME", "Select cache attachment (default, none, or name1,name2)");
+		spec.flag("--no-cache", "Disable all caches (cold run)");
+		spec.option("--remote", "NAME", "Preferred GitHub git remote");
+		spec.option("--actor", "LOGIN", "Actor login for trust-tier evaluation");
+		spec.flag("--check-github", "Check GitHub commit statuses as a dedupe layer");
+		spec.flag("--json", "Output plan as JSON");
+		spec.positional("jobs", "Optional job names to plan", false);
+		spec.allowExtraPositionals();
+
+		CLIParsed parsed = spec.parseArgs(CLIArgs.from(args, "btrci plan"));
+		if (parsed.helpRequested) { Console.log(parsed.help); return 0; }
+		if (!parsed.ok()) { throw f"btrci plan: {parsed.errorMessage()}"; }
+
+		var gitRepo = GitRepo();
+		var manifest = ManifestLoader.discover(gitRepo.root(), parsed.option("manifest"), parsed.positionals);
+		var graph = DeviceGraphLoader.discover(parsed.option("devices"));
+		var store = ReceiptStore(gitRepo);
+		var cacheSel = CacheResolver.parseSelection(parsed.values("cache"), parsed.flag("no-cache"));
+		var targets = BtrciCLI.splitCsvValues(parsed.values("target"));
+
+		ExecutionPlan plan = Scheduler.buildPlan(gitRepo, manifest, graph, store, cacheSel, parsed.positionals, targets, parsed.option("actor"), parsed.flag("check-github"), parsed.option("remote"));
+		if (parsed.flag("json")) {
+			Console.log(plan.toJson().stringifyPretty(2));
+		} else {
+			Console.log(plan.formatText());
+		}
+		return 0;
+	}
+
+	private int cmdWake(Vector<string> args) {
+		CLISpec spec = CLISpec("btrci wake", "Wake a remote host via SSH probe, UDP WoL / power hook, and detect initrd LUKS");
+		spec.option("--devices", "PATH", "Explicit devices.toml path");
+		spec.option("--timeout", "SEC", "Maximum seconds to wait for SSH (default: 90)");
+		spec.option("--poll", "SEC", "Poll interval in seconds (default: 2)");
+		spec.flag("--unlock-session", "Unlock remote desktop session after SSH comes up");
+		spec.flag("--json", "Output wake result(s) as JSON");
+		spec.positional("node", "Device node name from devices.toml", true);
+
+		CLIParsed parsed = spec.parseArgs(CLIArgs.from(args, "btrci wake"));
+		if (parsed.helpRequested) { Console.log(parsed.help); return 0; }
+		if (!parsed.ok()) { throw f"btrci wake: {parsed.errorMessage()}"; }
+
+		string nodeName = parsed.positional(0);
+		int timeoutSec = parsed.has("timeout") ? BtrciCLI.parseIntOption("--timeout", parsed.option("timeout")) : 90;
+		int pollMs = parsed.has("poll") ? BtrciCLI.parseDurationMillis("--poll", parsed.option("poll")) : 2000;
+		bool unlockSession = parsed.flag("unlock-session");
+
+		DeviceGraph graph = DeviceGraphLoader.discover(parsed.option("devices"));
+		if (!graph.nodes.contains(nodeName)) {
+			Vector<string> known = graph.nodeOrder.sorted();
+			throw f"btrci: unknown device '{nodeName}'; configured nodes: {known.join(", ")}";
+		}
+
+		DeviceNode hostTarget = graph.hostFor(nodeName);
+		Vector<DeviceNode> hops = graph.sshHops(hostTarget.name);
+		var waker = HostWake(SystemWakeTransport());
+		Vector<WakeResult> results = [];
+
+		if (hops.isEmpty()) {
+			results.push(waker.wakeNode(hostTarget, timeoutSec, pollMs, unlockSession));
+		} else {
+			for (int idx = 0; idx < hops.length; idx++) {
+				DeviceNode hop = hops.get(idx);
+				Vector<DeviceNode> jumps = [];
+				for (int j = 0; j < idx; j++) { jumps.push(hops.get(j)); }
+				WakeResult res = waker.wakeNode(hop, timeoutSec, pollMs, unlockSession && hop.name == hostTarget.name, jumps);
+				results.push(res);
+				if (!res.ready()) { break; }
+			}
+		}
+
+		WakeResult last = results.get(results.length - 1);
+		if (parsed.flag("json")) {
+			JSONValue arr = JSONValue.makeArray();
+			for r in results { arr.push(r.toJson()); }
+			Console.log(arr.stringifyPretty(2));
+		} else {
+			for r in results {
+				Console.log(f"btrci: wake {r.node}: {r.message}");
+			}
+		}
+		return last.exitCode();
+	}
+
+	private int cmdRun(Vector<string> args) {
+		CLISpec spec = CLISpec("btrci run", "Execute jobs on a clean tree across local, SSH, Podman, and BTRVM nodes");
+		spec.option("--manifest", "PATH", "Explicit manifest path");
+		spec.option("--devices", "PATH", "Explicit devices.toml path (or 'none')");
+		spec.flag("--parallel", "Run independent jobs concurrently respecting locks and host capacity");
+		spec.flag("--wake", "Wake remote host hops before dispatching");
+		spec.option("--cache", "NAME", "Select cache attachment");
+		spec.flag("--no-cache", "Disable all caches (cold run)");
+		spec.option("--target", "TARGET", "Filter execution targets");
+		spec.option("--remote", "NAME", "Preferred GitHub git remote");
+		spec.option("--actor", "LOGIN", "Actor login for trust-tier evaluation");
+		spec.flag("--sync-notes", "Fetch and push refs/notes/btrci receipts");
+		spec.flag("--check-github", "Check GitHub commit statuses as a dedupe layer");
+		spec.flag("--dedupe", "Force-enable receipt deduplication");
+		spec.flag("--no-dedupe", "Disable receipt deduplication");
+		spec.flag("--force", "Alias for --no-dedupe");
+		spec.option("--log-dir", "DIR", "Archive per-job logs into DIR");
+		spec.option("--locks-dir", "DIR", "Override coordination lock directory");
+		spec.positional("jobs", "Optional job names to execute", false);
+		spec.allowExtraPositionals();
+
+		CLIParsed parsed = spec.parseArgs(CLIArgs.from(args, "btrci run"));
+		if (parsed.helpRequested) { Console.log(parsed.help); return 0; }
+		if (!parsed.ok()) { throw f"btrci run: {parsed.errorMessage()}"; }
+
+		bool forceDedupe = parsed.flag("dedupe");
+		bool disableDedupe = parsed.flag("no-dedupe") || parsed.flag("force");
+		if (forceDedupe && disableDedupe) {
+			throw "btrci run: --dedupe cannot be combined with --no-dedupe / --force";
+		}
+
+		var gitRepo = GitRepo();
+		var manifest = ManifestLoader.discover(gitRepo.root(), parsed.option("manifest"), parsed.positionals);
+		var graph = DeviceGraphLoader.discover(parsed.option("devices"));
+		var store = ReceiptStore(gitRepo);
+		var cacheSel = CacheResolver.parseSelection(parsed.values("cache"), parsed.flag("no-cache"));
+		var targets = BtrciCLI.splitCsvValues(parsed.values("target"));
+		string remoteOpt = parsed.option("remote");
+		bool syncNotes = parsed.flag("sync-notes");
+
+		if (syncNotes) {
+			try {
+				GitRemote rem = gitRepo.detectGitHubRemote(remoteOpt);
+				gitRepo.syncNotes(rem.name, false);
+			} catch (string _) {}
+		}
+
+		ExecutionPlan plan = Scheduler.buildPlan(gitRepo, manifest, graph, store, cacheSel, parsed.positionals, targets, parsed.option("actor"), parsed.flag("check-github"), remoteOpt);
+
+		bool dedupeEnabled = true;
+		if (forceDedupe) {
+			dedupeEnabled = true;
+		} else if (disableDedupe) {
+			dedupeEnabled = false;
+		} else if (!manifest.isLegacy()) {
+			dedupeEnabled = true;
+		} else {
+			bool hasNonLocal = false;
+			for item in plan.items {
+				DeviceNode? n = item.node;
+				if (n != null && !n.isLocalHost()) { hasNonLocal = true; break; }
+			}
+			dedupeEnabled = parsed.flag("parallel") || !targets.isEmpty() || hasNonLocal;
+		}
+
+		int code = Scheduler.executePlan(gitRepo, manifest, graph, store, plan, parsed.flag("parallel"), parsed.flag("wake"), dedupeEnabled, syncNotes, remoteOpt, !parsed.positionals.isEmpty(), parsed.option("log-dir"), parsed.option("locks-dir"));
+
+		if (syncNotes && code == 0) {
+			try {
+				GitRemote rem = gitRepo.detectGitHubRemote(remoteOpt);
+				gitRepo.syncNotes(rem.name, true);
+			} catch (string _) {}
+		}
+		return code;
+	}
+
+	private int cmdStatus(Vector<string> args) {
+		CLISpec spec = CLISpec("btrci status", "Show local and cross-device receipts recorded for HEAD");
+		spec.option("--remote", "NAME", "Preferred GitHub git remote");
+		spec.flag("--sync-notes", "Fetch refs/notes/btrci before listing");
+		spec.flag("--json", "Output status as JSON");
+
+		CLIParsed parsed = spec.parseArgs(CLIArgs.from(args, "btrci status"));
+		if (parsed.helpRequested) { Console.log(parsed.help); return 0; }
+		if (!parsed.ok()) { throw f"btrci status: {parsed.errorMessage()}"; }
+
+		var gitRepo = GitRepo();
+		if (parsed.flag("sync-notes")) {
+			try {
+				GitRemote rem = gitRepo.detectGitHubRemote(parsed.option("remote"));
+				gitRepo.syncNotes(rem.name, false);
+			} catch (string _) {}
+		}
+
+		string commit = gitRepo.head();
+		string treeHash = gitRepo.tree(commit);
+		var store = ReceiptStore(gitRepo);
+		Vector<JSONValue> entries = store.listForCommit(commit, treeHash, true);
+
+		if (parsed.flag("json")) {
+			JSONValue doc = JSONValue.makeObject();
+			doc.set("commit", JSONValue.makeString(commit));
+			doc.set("tree", JSONValue.makeString(treeHash));
+			JSONValue arr = JSONValue.makeArray();
+			for entry in entries { arr.push(entry); }
+			doc.set("receipts", arr);
+			Console.log(doc.stringifyPretty(2));
+			return 0;
+		}
+
+		if (entries.isEmpty()) {
+			string shortSha = commit.length >= 12 ? commit.substring(0, 12) : commit;
+			Console.log(f"Nothing is recorded for {shortSha}.");
+			return 0;
+		}
+
+		for entry in entries {
+			bool isPub = entry.has("published") && entry.get("published").isObject() && entry.get("published").has(commit);
+			string pubFlag = isPub ? "published" : "not published";
+			string recCommit = ReceiptStore.jsonStr(entry, "commit");
+			string shortRec = recCommit.length >= 12 ? recCommit.substring(0, 12) : recCommit;
+			string sameFiles = recCommit == commit ? "" : f"  (run on {shortRec}, the same files)";
+			string extra = "";
+			if (ReceiptStore.jsonStr(entry, "cache_mode") == "none") { extra = f"{extra}  [cold]"; }
+			string dsrc = ReceiptStore.jsonStr(entry, "dedupe_source");
+			if (!dsrc.isEmpty()) { extra = f"{extra}  [via {dsrc}]"; }
+			string ctx = ReceiptStore.jsonStr(entry, "context");
+			string host = ReceiptStore.jsonStr(entry, "host");
+			int secs = ReceiptStore.jsonInt(entry, "seconds", 0);
+			Console.log(f"{ctx}  passed on {host} in {secs} s  {pubFlag}{sameFiles}{extra}");
+		}
+		return 0;
+	}
+
+	private int cmdPublish(Vector<string> args) {
+		CLISpec spec = CLISpec("btrci publish", "Post recorded passes to GitHub as local/<platform>/<job> commit statuses");
+		spec.option("--remote", "NAME", "Preferred GitHub git remote");
+
+		CLIParsed parsed = spec.parseArgs(CLIArgs.from(args, "btrci publish"));
+		if (parsed.helpRequested) { Console.log(parsed.help); return 0; }
+		if (!parsed.ok()) { throw f"btrci publish: {parsed.errorMessage()}"; }
+
+		var gitRepo = GitRepo();
+		string commit = gitRepo.head();
+		string treeHash = gitRepo.tree(commit);
+		var store = ReceiptStore(gitRepo);
+		GitRemote detected = gitRepo.detectGitHubRemote(parsed.option("remote"));
+		GitHubStatuses.publishCommit(store, detected.repoSlug, commit, treeHash);
+		return 0;
+	}
+
+	private int cmdPush(Vector<string> args) {
+		string preferredRemote = "";
+		Vector<string> forwarded = [];
+		int idx = 0;
+		while (idx < args.length) {
+			string tok = args.get(idx);
+			if (tok == "-h" || tok == "--help") {
+				Console.log("usage: btrci push [--remote NAME] [GIT_PUSH_ARGS...]\n\nPush holding ref refs/btrci/<sha>, publish all recorded statuses,\nremove the holding ref, then run `git push`.");
+				return 0;
+			}
+			if (tok == "--remote") {
+				if (idx + 1 >= args.length) { throw "btrci: --remote requires a remote name"; }
+				preferredRemote = args.get(idx + 1);
+				idx = idx + 2;
+				continue;
+			}
+			if (tok.startsWith("--remote=")) {
+				preferredRemote = tok.substring(9, tok.length);
+				idx = idx + 1;
+				continue;
+			}
+			forwarded.push(tok);
+			idx = idx + 1;
+		}
+		var gitRepo = GitRepo();
+		var store = ReceiptStore(gitRepo);
+		return GitHubStatuses.pushCommit(gitRepo, store, preferredRemote, forwarded);
+	}
+
+	private int cmdLock(Vector<string> args) {
+		string name = "";
+		int slots = 1;
+		string dir = "";
+		bool wait = true;
+		int timeoutMs = 0;
+		Vector<string> cmd = [];
+		bool inCmd = false;
+
+		int idx = 0;
+		while (idx < args.length) {
+			string tok = args.get(idx);
+			if (inCmd) {
+				cmd.push(tok);
+				idx = idx + 1;
+				continue;
+			}
+			if (tok == "-h" || tok == "--help") {
+				Console.log("usage: btrci lock <name> [--slots N] [--dir DIR] [--no-wait] [--timeout-ms MS] -- <cmd...>");
+				return 0;
+			}
+			if (tok == "--") {
+				inCmd = true;
+				idx = idx + 1;
+				continue;
+			}
+			if (tok == "--no-wait") {
+				wait = false;
+				idx = idx + 1;
+				continue;
+			}
+			if (tok == "--slots" || tok == "--dir" || tok == "--timeout-ms") {
+				if (idx + 1 >= args.length) { throw f"btrci lock: {tok} requires a value"; }
+				string val = args.get(idx + 1);
+				if (tok == "--slots") { slots = BtrciCLI.parseIntOption(tok, val); }
+				else if (tok == "--dir") { dir = val; }
+				else if (tok == "--timeout-ms") { timeoutMs = BtrciCLI.parseIntOption(tok, val); }
+				idx = idx + 2;
+				continue;
+			}
+			if (tok.startsWith("-") && name.isEmpty()) {
+				throw f"btrci lock: unknown option '{tok}'";
+			}
+			if (name.isEmpty()) {
+				name = tok;
+				idx = idx + 1;
+			} else {
+				// Allow `btrci lock <name> <cmd...>` without `--` just like `withlock.sh <name> <cmd...>`.
+				inCmd = true;
+				cmd.push(tok);
+				idx = idx + 1;
+			}
+		}
+
+		if (name.isEmpty() || cmd.isEmpty()) {
+			throw "usage: btrci lock <name> [--slots N] [--dir DIR] [--no-wait] [--timeout-ms MS] [--] <cmd...>";
+		}
+		return SlotLock.runLocked(name, cmd, slots, dir, wait, timeoutMs);
+	}
+
+	private int cmdJob(Vector<string> args) {
+		Vector<string> envVars = [];
+		Vector<string> steps = [];
+		string cacheDir = "";
+		string logPath = "";
+		bool keepOnFail = true;
+		bool afterSep = false;
+
+		int idx = 0;
+		while (idx < args.length) {
+			string tok = args.get(idx);
+			if (afterSep) {
+				steps.push(tok);
+				idx = idx + 1;
+				continue;
+			}
+			if (tok == "-h" || tok == "--help") {
+				Console.log("usage: btrci job [NAME=value ...] [--cache-dir DIR] [--no-keep-on-fail] [--log PATH] -- <step> [<step>...]");
+				return 0;
+			}
+			if (tok == "--") {
+				afterSep = true;
+				idx = idx + 1;
+				continue;
+			}
+			if (tok == "--no-keep-on-fail") {
+				keepOnFail = false;
+				idx = idx + 1;
+				continue;
+			}
+			if (tok == "--cache-dir" || tok == "--log") {
+				if (idx + 1 >= args.length) { throw f"btrci job: {tok} requires a value"; }
+				if (tok == "--cache-dir") { cacheDir = args.get(idx + 1); }
+				else { logPath = args.get(idx + 1); }
+				idx = idx + 2;
+				continue;
+			}
+			if (tok.contains("=")) {
+				envVars.push(tok);
+				idx = idx + 1;
+				continue;
+			}
+			throw f"btrci job: expected NAME=value, option, or --, not '{tok}'";
+		}
+
+		var gitRepo = GitRepo();
+		return Executor.runCleanCloneJob(gitRepo, envVars, steps, cacheDir, keepOnFail, logPath);
+	}
+
+	/// Top-level CLI entry point (`arguments` are CLI arguments excluding argv[0]).
+	public int run(Vector<string> arguments) {
+		if (arguments.isEmpty() || arguments.get(0) == "-h" || arguments.get(0) == "--help" || arguments.get(0) == "help") {
+			Console.log(BtrciCLI.usageText());
+			return arguments.isEmpty() ? 1 : 0;
+		}
+
+		string command = arguments.get(0);
+		Vector<string> rest = [];
+		for (int i = 1; i < arguments.length; i++) {
+			rest.push(arguments.get(i));
+		}
+
+		try {
+			if (command == "plan") { return self.cmdPlan(rest); }
+			if (command == "wake") { return self.cmdWake(rest); }
+			if (command == "run") { return self.cmdRun(rest); }
+			if (command == "status") { return self.cmdStatus(rest); }
+			if (command == "publish") { return self.cmdPublish(rest); }
+			if (command == "push") { return self.cmdPush(rest); }
+			if (command == "lock") { return self.cmdLock(rest); }
+			if (command == "job") { return self.cmdJob(rest); }
+		} catch (string err) {
+			Console.error(err);
+			return 1;
+		}
+
+		Console.error(f"btrci: unknown command {command}\n\n{BtrciCLI.usageText()}");
+		return 1;
+	}
+}

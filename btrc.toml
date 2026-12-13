@@ -9,9 +9,17 @@ strict_imports = true
 module_units = false
 target = "host"
 
+[bin.btrci]
+entry = "src/Main.btrc"
+
 [tests.unit]
 glob = "tests/btrc/Test*.btrc"
 timeout_seconds = 60
+
+[tests.e2e]
+glob = "tests/btrc/E2E*.btrc"
+depends_on = ["btrci"]
+timeout_seconds = 90
 
 [checks]
 format = true

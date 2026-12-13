@@ -1,0 +1,129 @@
+//! End-to-end CLI tests exercising the compiled native `btrci` binary across `plan`, `run`, `status`, `push`, `lock`, `job`, and `wake`.
+
+import Library.Net.Sockets;
+import Library.System.FileSystem;
+import Library.System.Platform;
+import Library.System.Process;
+import Library.Testing;
+
+import btrci.GitRepo;
+import btrci.PlatformInfo;
+
+string btrciBin() {
+	string cwd = Platform.currentDirectory();
+	string bin = PathTools.join(PathTools.join(PathTools.join(cwd, "build"), "bin"), "btrci");
+	if (!FileSystem.isFile(bin)) {
+		throw f"compiled btrci binary not found at {bin}";
+	}
+	return bin;
+}
+
+void initGitRepo(string workDir, string originDir) {
+	var bare = GitRepo(originDir);
+	bare.run(["init", "-q", "--bare"]);
+
+	var repo = GitRepo(workDir);
+	repo.run(["init", "-q", "-b", "main"]);
+	repo.run(["config", "user.name", "tester"]);
+	repo.run(["config", "user.email", "tester@example.invalid"]);
+	repo.run(["config", "commit.gpgsign", "false"]);
+	repo.run(["config", f"url.{originDir}.insteadOf", "git@github.com:btr-apps/e2e.git"]);
+	repo.run(["remote", "add", "origin", "git@github.com:btr-apps/e2e.git"]);
+}
+
+void testCliPlanRunStatusPushAndDedupe() {
+	var dir = TestDir("btrci-e2e-cli-");
+	string binDir = dir.mkdir("bin");
+	string originDir = dir.mkdir("origin.git");
+	string workDir = dir.mkdir("work");
+	string cacheDir = dir.mkdir("cache");
+	string logsDir = dir.mkdir("logs");
+	string postedLog = dir.join("posted.log");
+
+	string ghPath = dir.writeFile("bin/gh", "#!/bin/sh\n" + f"echo \"$*\" >> \"{postedLog}\"\n", 0o755);
+	FileSystem.chmod(ghPath, 0o755);
+
+	initGitRepo(workDir, originDir);
+	string osName = PlatformInfo.currentOs();
+	string arch = PlatformInfo.currentArch();
+	dir.writeFile("work/.github/ci/fleet.toml", "schema = 2\nrepo = \"btr-apps/e2e\"\ntrusted_owner = \"schiffy91\"\n\n" + "[jobs.unit]\n" + "run = \"echo unit-ok\"\n" + f"requires = {{ os = \"{osName}\", arch = \"{arch}\", isolation = \"bare-metal\" }}\n");
+	var repo = GitRepo(workDir);
+	repo.run(["add", "."]);
+	repo.run(["commit", "-qm", "init"]);
+	string sha = repo.head();
+
+	string oldPath = Environment.get("PATH", "");
+	Vector<string> env = [
+		f"PATH={binDir}:{oldPath}",
+		f"BTRCI_CACHE_DIR={cacheDir}",
+		"BTRCI_DEVICES=none"
+	];
+
+	ExecResult planRes = Process.run(btrciBin(), ["plan", "--json"], cwd=workDir, environment=env, stdinMode=CHILD_STDIN_NULL);
+	Expect.intEq((long long)planRes.code, 0LL, "plan --json exits 0");
+	JSONValue planJson = JSONValue.parse(planRes.stdout());
+	Expect.strEq(planJson.get("plan").at(0).get("action").asString(), "dispatch", "initially dispatch");
+
+	ExecResult runRes = Process.run(btrciBin(), ["run", "--log-dir", logsDir, "unit"], cwd=workDir, environment=env, stdinMode=CHILD_STDIN_NULL);
+	Expect.intEq((long long)runRes.code, 0LL, "run exits 0");
+	Expect.contains(runRes.stdout(), "unit passed", "run printed pass");
+	Expect.contains(FileSystem.readText(PathTools.join(logsDir, "unit.log")), "unit-ok", "job log archived");
+
+	ExecResult statusRes = Process.run(btrciBin(), ["status"], cwd=workDir, environment=env, stdinMode=CHILD_STDIN_NULL);
+	Expect.intEq((long long)statusRes.code, 0LL, "status exits 0");
+	Expect.contains(statusRes.stdout(), f"local/{osName}-{arch}/unit", "status lists context");
+	Expect.contains(statusRes.stdout(), "not published", "status shows unpublished");
+
+	ExecResult pushRes = Process.run(btrciBin(), ["push", "-q", "origin", "main"], cwd=workDir, environment=env, stdinMode=CHILD_STDIN_NULL);
+	Expect.intEq((long long)pushRes.code, 0LL, "push exits 0");
+	Expect.contains(FileSystem.readText(postedLog), f"repos/btr-apps/e2e/statuses/{sha} -f state=success -f context=local/{osName}-{arch}/unit", "status published on push");
+
+	ExecResult plan2 = Process.run(btrciBin(), ["plan", "--json"], cwd=workDir, environment=env, stdinMode=CHILD_STDIN_NULL);
+	JSONValue plan2Json = JSONValue.parse(plan2.stdout());
+	Expect.strEq(plan2Json.get("plan").at(0).get("action").asString(), "skip-cached", "second plan dedupes");
+}
+
+void testCliLockAndJobSubcommands() {
+	var dir = TestDir("btrci-e2e-lockjob-");
+	string locksDir = dir.mkdir("locks");
+	string originDir = dir.mkdir("origin.git");
+	string workDir = dir.mkdir("work");
+	string jobCache = dir.mkdir("job-cache");
+	string jobLog = dir.join("job.log");
+
+	ExecResult lockOk = Process.run(btrciBin(), ["lock", "btrcc-build", "--slots", "2", "--dir", locksDir, "--", "sh", "-c", "echo slot-ran"], cwd=dir.path, stdinMode=CHILD_STDIN_NULL);
+	Expect.intEq((long long)lockOk.code, 0LL, "lock exits 0");
+	Expect.contains(lockOk.stdout(), "slot-ran", "locked command output printed");
+
+	ExecResult lockFail = Process.run(btrciBin(), ["lock", "gate", "--dir", locksDir, "--", "sh", "-c", "exit 9"], cwd=dir.path, stdinMode=CHILD_STDIN_NULL);
+	Expect.intEq((long long)lockFail.code, 9LL, "lock propagates non-zero exit code");
+
+	initGitRepo(workDir, originDir);
+	dir.writeFile("work/hello.txt", "world\n");
+	var repo = GitRepo(workDir);
+	repo.run(["add", "."]);
+	repo.run(["commit", "-qm", "job init"]);
+
+	ExecResult jobRes = Process.run(btrciBin(), ["job", "TAG=42", "--cache-dir", jobCache, "--log", jobLog, "--", "cat hello.txt", "echo tag=$TAG ci=$CI"], cwd=workDir, stdinMode=CHILD_STDIN_NULL);
+	Expect.intEq((long long)jobRes.code, 0LL, "job exits 0");
+	string logged = FileSystem.readText(jobLog);
+	Expect.contains(logged, "world", "step 1 read committed file");
+	Expect.contains(logged, "tag=42 ci=true", "step 2 saw env and CI=true");
+}
+
+void testCliWakeInitrdLuksExitCode2() {
+	var dir = TestDir("btrci-e2e-wake-");
+	TCPListener initrdServer = TCPListener.listen(IPv4Address.loopback(), 0);
+	int initrdPort = initrdServer.port();
+	try {
+		string devices = dir.writeFile("devices.toml", "local_node = \"mbp21\"\n\n" + "[nodes.mbp21]\nkind = \"host\"\ntransport = \"local\"\n\n" + "[nodes.FRACTAL-NORTH]\nkind = \"host\"\ntransport = \"ssh://agent@127.0.0.1:1\"\n" + f"wake = {{ wol_mac = \"aa:bb:cc:dd:ee:ff\", broadcast = \"127.0.0.1\", wol_port = 9999, initrd_ssh_port = {initrdPort} }}\n");
+		ExecResult res = Process.run(btrciBin(), ["wake", "FRACTAL-NORTH", "--devices", devices, "--timeout", "3", "--poll", "0.05"], cwd=dir.path, environment=["BTRCI_SSH_BIN=false"], stdinMode=CHILD_STDIN_NULL);
+		Expect.intEq((long long)res.code, 2LL, "wake returns exit code 2 at initrd LUKS");
+		Expect.contains(res.stdout(), "initrd LUKS unlock", "message describes initrd LUKS");
+		Expect.contains(res.stdout(), f"ssh -p {initrdPort} root@127.0.0.1", "unlock ssh command printed");
+	} finally {
+		initrdServer.close();
+	}
+}
+
+int main() { return TestSuite("CliEndToEnd").add("plan run status push and dedupe", testCliPlanRunStatusPushAndDedupe).add("lock and job subcommands", testCliLockAndJobSubcommands).add("wake initrd LUKS exit code 2", testCliWakeInitrdLuksExitCode2).run(); }
