@@ -1,69 +1,98 @@
 {
-  description = "btrci: device-graph local, remote, container, and VM CI orchestrator";
+  description = "btrci: device-graph local, remote, container, and VM CI orchestrator written in BTRC";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    btrc.url = "github:btr-apps/btrc";
+    nixpkgs.follows = "btrc/nixpkgs";
+  };
 
-  outputs = { self, nixpkgs }:
+  outputs = { self, btrc, nixpkgs }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       each = body: nixpkgs.lib.genAttrs systems (system: body nixpkgs.legacyPackages.${system});
-      pySrc = pkgs: pkgs.lib.fileset.toSource {
+      workspaceSrc = pkgs: pkgs.lib.fileset.toSource {
         root = ./.;
         fileset = pkgs.lib.fileset.unions [
           ./.github/workflows/local-passes.yml
-          ./pyproject.toml
+          ./btrc.toml
           ./src
-          ./tests
+          ./tests/btrc
         ];
       };
     in {
       packages = each (pkgs: rec {
-        btrci = import ./package.nix { inherit pkgs; };
+        btrci = import ./package.nix { inherit pkgs btrc; };
         default = btrci;
       });
 
-      devShells = each (pkgs: {
-        default = pkgs.mkShell {
-          packages = [
-            (pkgs.python3.withPackages (ps: [ ps.pytest ]))
-            pkgs.ruff
-            pkgs.git
-            pkgs.gh
-            pkgs.jq
-            pkgs.openssh
-          ];
-        };
-      });
+      devShells = each (pkgs:
+        let
+          btrcPkgs = btrc.packages.${pkgs.stdenv.hostPlatform.system};
+        in {
+          default = pkgs.mkShell {
+            packages = [
+              btrcPkgs.btrc-build
+              btrcPkgs.btrc-format
+              btrcPkgs.btrcc
+              btrcPkgs.btrcpy
+              btrcPkgs.btrc-native-plan
+              pkgs.git
+              pkgs.gh
+              pkgs.jq
+              pkgs.openssh
+            ];
+          };
+        });
 
-      # The tool against a repository of its own, plus unit/integration pytest and ruff checks.
+      # The tool against a repository of its own, plus pure-BTRC/format checks
+      # and full BTRC unit + E2E test suites.
       # A repository that uses the tool builds the same check against its table and workflow:
-      #   import "${inputs.btrci}/tests/btrci.nix" { inherit pkgs; table = ./.github/ci/local.json; workflow = ./.github/workflows/checks.yml; jobs = [ "lint" "checks" ]; }
-      checks = each (pkgs: {
-        btrci = import ./tests/btrci.nix { inherit pkgs; };
-        pytest = pkgs.runCommand "btrci-pytest" {
-          nativeBuildInputs = [
-            (pkgs.python3.withPackages (ps: [ ps.pytest ]))
-            pkgs.git
-            pkgs.jq
-          ];
-        } ''
-          export HOME=$TMPDIR/home
-          export BTRCI_DEVICES=none
-          mkdir -p "$HOME"
-          cp -r ${pySrc pkgs} "$TMPDIR/src"
-          chmod -R u+w "$TMPDIR/src"
-          cd "$TMPDIR/src"
-          pytest -q
-          touch "$out"
-        '';
-        ruff = pkgs.runCommand "btrci-ruff" {
-          nativeBuildInputs = [ pkgs.ruff ];
-        } ''
-          cd ${pySrc pkgs}
-          ruff check --no-cache src tests
-          ruff format --check --no-cache src tests
-          touch "$out"
-        '';
-      });
+      #   import "${inputs.btrci}/tests/btrci.nix" { inherit pkgs; tool = inputs.btrci.packages.${system}.btrci; table = ./.github/ci/local.json; workflow = ./.github/workflows/checks.yml; jobs = [ "lint" "checks" ]; }
+      checks = each (pkgs:
+        let
+          system = pkgs.stdenv.hostPlatform.system;
+          btrcPkgs = btrc.packages.${system};
+        in {
+          btrci = import ./tests/btrci.nix {
+            inherit pkgs;
+            tool = self.packages.${system}.btrci;
+          };
+
+          btrc-check = pkgs.runCommand "btrci-btrc-check" {
+            nativeBuildInputs = [ btrcPkgs.btrc-build ];
+          } ''
+            export HOME="$TMPDIR/home"
+            export BTRC_CACHE_DIR="$TMPDIR/btrc-cache"
+            export BTRC_STATE_DIR="$TMPDIR/btrc-state"
+            mkdir -p "$HOME" "$BTRC_CACHE_DIR" "$BTRC_STATE_DIR"
+            cp -r ${workspaceSrc pkgs} "$TMPDIR/work"
+            chmod -R u+w "$TMPDIR/work"
+            cd "$TMPDIR/work"
+            btrc-build check --strict-warnings
+            touch "$out"
+          '';
+
+          btrc-tests = pkgs.runCommand "btrci-btrc-tests" {
+            nativeBuildInputs = [
+              btrcPkgs.btrc-build
+              pkgs.stdenv.cc
+              pkgs.pkg-config
+              pkgs.git
+              pkgs.jq
+              pkgs.bash
+            ];
+          } ''
+            export HOME="$TMPDIR/home"
+            export BTRC_CACHE_DIR="$TMPDIR/btrc-cache"
+            export BTRC_STATE_DIR="$TMPDIR/btrc-state"
+            export BTRCI_DEVICES=none
+            mkdir -p "$HOME" "$BTRC_CACHE_DIR" "$BTRC_STATE_DIR"
+            cp -r ${workspaceSrc pkgs} "$TMPDIR/work"
+            chmod -R u+w "$TMPDIR/work"
+            cd "$TMPDIR/work"
+            btrc-build test --verbose
+            touch "$out"
+          '';
+        });
     };
 }

@@ -213,4 +213,92 @@ void testCliParallelLockSlots() {
 	Expect.intEq((long long)res.code, 0LL, "two jobs sharing 2-slot btrcc-build semaphore run concurrently");
 }
 
-int main() { return TestSuite("CliEndToEnd").add("plan run status push and dedupe", testCliPlanRunStatusPushAndDedupe).add("lock and job subcommands", testCliLockAndJobSubcommands).add("wake initrd LUKS exit code 2", testCliWakeInitrdLuksExitCode2).add("exec local remote and btrvm", testCliExecLocalRemoteAndBtrvm).add("parallel lock_slots semaphore", testCliParallelLockSlots).run(); }
+void testCliScopedInputsColdCacheAndNotesSync() {
+	var dir = TestDir("btrci-e2e-dedupe-");
+	string originDir = dir.mkdir("origin.git");
+	string workDir = dir.mkdir("work");
+	string clone2Dir = dir.join("clone2");
+	string cache1 = dir.mkdir("cache1");
+	string cache2 = dir.mkdir("cache2");
+	string counterFile = dir.join("runs.log");
+
+	initGitRepo(workDir, originDir);
+	string osName = PlatformInfo.currentOs();
+	string arch = PlatformInfo.currentArch();
+	dir.writeFile("work/src/app.txt", "v1\n");
+	dir.writeFile("work/README.md", "doc1\n");
+	dir.writeFile("work/.github/ci/fleet.toml", "schema = 2\nrepo = \"btr-apps/e2e\"\n\n" + "[caches.build]\nscope = \"shared-rw\"\npath = \"~/.cache/e2e-build\"\nenv = \"E2E_BUILD_CACHE\"\n\n" + "[jobs.scoped]\n" + f"run = \"echo ran >> {ShellWords.quote(counterFile)}\"\n" + f"requires = {{ os = \"{osName}\", arch = \"{arch}\", isolation = \"bare-metal\" }}\n" + "inputs = [\"src/**\"]\n");
+	var repo = GitRepo(workDir);
+	repo.run(["add", "."]);
+	repo.run(["commit", "-qm", "v1"]);
+	repo.run(["push", "-q", "origin", "main"]);
+
+	Vector<string> env1 = [f"BTRCI_CACHE_DIR={cache1}", "BTRCI_DEVICES=none"];
+	ExecResult r1 = Process.run(btrciBin(), ["run", "--sync-notes", "scoped"], cwd=workDir, environment=env1, stdinMode=CHILD_STDIN_NULL);
+	Expect.intEq((long long)r1.code, 0LL, "initial scoped run exits 0");
+
+	// Cold run (--no-cache) must NOT reuse warm receipt
+	ExecResult coldPlan = Process.run(btrciBin(), ["plan", "--no-cache", "--json", "scoped"], cwd=workDir, environment=env1, stdinMode=CHILD_STDIN_NULL);
+	Expect.strEq(JSONValue.parse(coldPlan.stdout()).get("plan").at(0).get("action").asString(), "dispatch", "cold run does not reuse warm receipt");
+
+	// Unrelated README edit keeps scoped input digest identical -> dedupes!
+	dir.writeFile("work/README.md", "doc2\n");
+	repo.run(["add", "README.md"]);
+	repo.run(["commit", "-qm", "doc tweak"]);
+	ExecResult docPlan = Process.run(btrciBin(), ["plan", "--json", "scoped"], cwd=workDir, environment=env1, stdinMode=CHILD_STDIN_NULL);
+	Expect.strEq(JSONValue.parse(docPlan.stdout()).get("plan").at(0).get("action").asString(), "skip-cached", "unrelated edit dedupes scoped job");
+
+	// Editing src/app.txt invalidates scoped input digest
+	dir.writeFile("work/src/app.txt", "v2\n");
+	repo.run(["add", "src/app.txt"]);
+	repo.run(["commit", "-qm", "src change"]);
+	ExecResult srcPlan = Process.run(btrciBin(), ["plan", "--json", "scoped"], cwd=workDir, environment=env1, stdinMode=CHILD_STDIN_NULL);
+	Expect.strEq(JSONValue.parse(srcPlan.stdout()).get("plan").at(0).get("action").asString(), "dispatch", "src edit invalidates scoped job");
+
+	// Second clone with fresh cache skips via synced refs/notes/btrci!
+	FileSystem.mkdirp(clone2Dir, 0o755);
+	initGitRepo(clone2Dir, originDir);
+	var repo2 = GitRepo(clone2Dir);
+	repo2.run(["fetch", "-q", "origin", "main"]);
+	repo2.run(["checkout", "-q", "FETCH_HEAD"]);
+	Vector<string> env2 = [f"BTRCI_CACHE_DIR={cache2}", "BTRCI_DEVICES=none"];
+	ExecResult r2 = Process.run(btrciBin(), ["run", "--sync-notes", "scoped"], cwd=clone2Dir, environment=env2, stdinMode=CHILD_STDIN_NULL);
+	Expect.intEq((long long)r2.code, 0LL, f"second clone exits 0 via notes sync: {r2.stderr()}");
+	Expect.contains(r2.stdout(), "skipped", "second clone skipped via git-notes");
+	Vector<string> runs = Strings.split(FileSystem.readText(counterFile).trim(), "\n");
+	Expect.intEq((long long)runs.length, 1LL, "job body executed exactly once across clones");
+}
+
+void testCliConcurrentInFlightLeaseAttaches() {
+	var dir = TestDir("btrci-e2e-inflight-");
+	string originDir = dir.mkdir("origin.git");
+	string workDir = dir.mkdir("work");
+	string cacheDir = dir.mkdir("cache");
+	string startedFile = dir.join("started");
+	string counterFile = dir.join("runs.log");
+
+	initGitRepo(workDir, originDir);
+	string osName = PlatformInfo.currentOs();
+	string arch = PlatformInfo.currentArch();
+	string cmd = f"echo ran >> {ShellWords.quote(counterFile)}; touch {ShellWords.quote(startedFile)}; sleep 0.6; echo lease-done";
+	dir.writeFile("work/.github/ci/fleet.toml", "schema = 2\nrepo = \"btr-apps/e2e\"\n\n" + "[jobs.longjob]\n" + f"run = \"{cmd}\"\n" + f"requires = {{ os = \"{osName}\", arch = \"{arch}\", isolation = \"bare-metal\" }}\n");
+	var repo = GitRepo(workDir);
+	repo.run(["add", "."]);
+	repo.run(["commit", "-qm", "lease test"]);
+
+	Vector<string> env = [f"BTRCI_CACHE_DIR={cacheDir}", "BTRCI_DEVICES=none"];
+	BackgroundProcess p1 = Process.start(btrciBin(), ["run", "longjob"], cwd=workDir, environment=env, stdinMode=CHILD_STDIN_NULL);
+	for (int i = 0; i < 60 && !FileSystem.isFile(startedFile); i++) {
+		Timer.sleepMillis(25);
+	}
+	Expect.isTrue(FileSystem.isFile(startedFile), "first runner started before second launches");
+	BackgroundProcess p2 = Process.start(btrciBin(), ["run", "longjob"], cwd=workDir, environment=env, stdinMode=CHILD_STDIN_NULL);
+	p1.wait();
+	p2.wait();
+	Expect.intEq((long long)p1.code(), 0LL, "first runner exited 0");
+	Expect.intEq((long long)p2.code(), 0LL, "follower exited 0");
+	Vector<string> runs = Strings.split(FileSystem.readText(counterFile).trim(), "\n");
+	Expect.intEq((long long)runs.length, 1LL, "command executed only once while concurrent caller attached");
+}
+
+int main() { return TestSuite("CliEndToEnd").add("plan run status push and dedupe", testCliPlanRunStatusPushAndDedupe).add("lock and job subcommands", testCliLockAndJobSubcommands).add("wake initrd LUKS exit code 2", testCliWakeInitrdLuksExitCode2).add("exec local remote and btrvm", testCliExecLocalRemoteAndBtrvm).add("parallel lock_slots semaphore", testCliParallelLockSlots).add("scoped inputs cold cache and notes sync", testCliScopedInputsColdCacheAndNotesSync).add("concurrent in-flight lease attaches", testCliConcurrentInFlightLeaseAttaches).run(); }

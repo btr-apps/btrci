@@ -8,31 +8,24 @@ path = "/nix/store"
 mount = "/nix/store"
 key = "flake.lock"
 
-[caches.pytest]
-scope = "shared-rw"
-path = "~/.cache/btrci/pytest"
-mount = "/cache/pytest"
-env = "PYTEST_CACHE_DIR"
-key = "pyproject.toml"
-
-[jobs.lint]
-run = "ruff check src tests && ruff format --check src tests"
+[jobs.btrc-check]
+run = "btrc-build check --strict-warnings"
 requires = { os = "linux", arch = "x86_64", isolation = "sandbox" }
 resources = { cpus = 2, ram_gib = 2, timeout_min = 5 }
-inputs = ["src/**", "tests/**", "pyproject.toml"]
+inputs = ["src/**", "tests/btrc/**", "btrc.toml"]
 light = true
 
-[jobs.pytest-linux-x64]
-run = "pytest -q"
-requires = { os = "linux", arch = "x86_64", isolation = "sandbox" }
-resources = { cpus = 4, ram_gib = 4, timeout_min = 10 }
-inputs = ["src/**", "tests/**", "pyproject.toml"]
+[jobs.checks-linux-x64]
+run = ".github/ci/checks.sh"
+requires = { os = "linux", arch = "x86_64", isolation = "bare-metal" }
+resources = { cpus = 4, ram_gib = 8, timeout_min = 15 }
+inputs = ["src/**", "tests/**", "btrc.toml", "flake.nix", "flake.lock", "package.nix", ".github/**"]
 
-[jobs.pytest-macos-arm64]
-run = "pytest -q"
+[jobs.checks-macos-arm64]
+run = ".github/ci/checks.sh"
 requires = { os = "macos", arch = "arm64", isolation = "bare-metal" }
-resources = { cpus = 4, ram_gib = 4, timeout_min = 10 }
-inputs = ["src/**", "tests/**", "pyproject.toml"]
+resources = { cpus = 4, ram_gib = 8, timeout_min = 15 }
+inputs = ["src/**", "tests/**", "btrc.toml", "flake.nix", "flake.lock", "package.nix", ".github/**"]
 
 [jobs.checks]
 run = ".github/ci/checks.sh"

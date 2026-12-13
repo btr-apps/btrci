@@ -116,4 +116,23 @@ void testInitrdLuksDetectedViaRealLoopbackTcp() {
 	}
 }
 
-int main() { return TestSuite("Wake").add("magic packet and validation", testMagicPacketAndValidation).add("already awake skips WoL", testAlreadyAwakeSkipsWol).add("WoL and power hook then SSH poll", testWolAndPowerHookThenSshPoll).add("initrd LUKS detected via real loopback TCP", testInitrdLuksDetectedViaRealLoopbackTcp).run(); }
+void testRealLoopbackUdpMagicPacketDelivery() {
+	UDPSocket receiver = UDPSocket.bind(IPv4Address.loopback(), 0);
+	int port = receiver.port();
+	try {
+		Bytes pkt = WakeOnLan.buildMagicPacket("aa:bb:cc:dd:ee:ff");
+		bool ok = WakeOnLan.send("127.0.0.1", port, pkt);
+		Expect.isTrue(ok, "UDP magic packet send succeeded");
+		UDPDatagram? got = receiver.recvFrom(128, 1000);
+		if (got == null) {
+			Expect.fail("expected magic packet datagram on loopback");
+			return;
+		}
+		Expect.intEq((long long)got.data.length, 102LL, "received 102-byte magic packet");
+		Expect.strEq(got.data.toHex(), pkt.toHex(), "received payload matches magic packet");
+	} finally {
+		receiver.close();
+	}
+}
+
+int main() { return TestSuite("Wake").add("magic packet and validation", testMagicPacketAndValidation).add("real loopback UDP magic packet delivery", testRealLoopbackUdpMagicPacketDelivery).add("already awake skips WoL", testAlreadyAwakeSkipsWol).add("WoL and power hook then SSH poll", testWolAndPowerHookThenSshPoll).add("initrd LUKS detected via real loopback TCP", testInitrdLuksDetectedViaRealLoopbackTcp).run(); }

@@ -1,6 +1,8 @@
 //! Wake-on-LAN magic packet construction and UDP broadcast transmission.
 
-/// Builds and sends 102-byte Wake-on-LAN magic packets.
+import Library.Net.Sockets;
+
+/// Builds and sends 102-byte Wake-on-LAN magic packets over `UDPSocket`.
 class WakeOnLan {
 	/// Parses a MAC address separated by `:`, `-`, `.`, or bare 12 hex digits into 6 bytes.
 	class Bytes? parseMac(string mac) {
@@ -36,15 +38,27 @@ class WakeOnLan {
 
 	/// Sends `packet` as a UDP broadcast datagram to `ipv4Address:port` (and optionally `unicastHost`).
 	class bool send(string ipv4Address, int port, Bytes packet, string unicastHost = "") {
-		if (ipv4Address.isEmpty() || port <= 0 || port > 65535 || packet.isEmpty()) {
+		if (port <= 0 || port > 65535 || packet.isEmpty()) {
 			return false;
 		}
-		string hex = packet.toHex();
-		int sent = btrciWolSendHexPacket(ipv4Address, port, hex);
-		bool ok = sent == packet.length;
-		if (!unicastHost.isEmpty() && unicastHost != ipv4Address) {
-			btrciWolSendHexPacket(unicastHost, port, hex);
+		IPv4Address? dest = ipv4Address.isEmpty() ? IPv4Address.broadcast() : IPv4Address.parse(ipv4Address.trim());
+		if (dest == null) {
+			return false;
 		}
-		return ok;
+		UDPSocket sock = UDPSocket.open();
+		try {
+			sock.setBroadcast(true);
+			int sent = sock.sendTo(dest, port, packet);
+			bool ok = sent == packet.length;
+			if (!unicastHost.isEmpty() && unicastHost.trim() != ipv4Address.trim()) {
+				IPv4Address? uni = IPv4Address.parse(unicastHost.trim());
+				if (uni != null) {
+					sock.sendTo(uni, port, packet);
+				}
+			}
+			return ok;
+		} finally {
+			sock.close();
+		}
 	}
 }

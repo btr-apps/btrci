@@ -58,7 +58,7 @@ class WakeResult {
 interface IWakeTransport {
 	@blocking(spawn) bool probeSsh(DeviceNode node, Vector<DeviceNode> jumpHosts, int timeoutSec);
 	bool probeTcp(string host, int port, int timeoutMs);
-	bool sendWol(string mac, string broadcast, int port, string unicastHost);
+	@blocking(io) bool sendWol(string mac, string broadcast, int port, string unicastHost);
 	@blocking(spawn) ExecResult runPowerHook(DeviceNode node);
 	@blocking(spawn) bool unlockSession(DeviceNode node, Vector<DeviceNode> jumpHosts);
 	@blocking(threadWait) void sleepMillis(int milliseconds);

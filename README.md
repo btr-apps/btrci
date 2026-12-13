@@ -4,7 +4,7 @@ Source: https://github.com/btr-apps/btrci
 
 Runs CI jobs across your local host, SSH peers, Podman containers, and ephemeral `btrvm` VMs, then posts GitHub commit statuses so GitHub Actions skips jobs you already passed.
 
-`btrci` schedules jobs from `.github/ci/fleet.toml` (schema 2) or legacy `ci/local.json` and `.github/ci/local.json`, and builds as a native BTRC binary (`btrc-build build`) alongside the legacy Python package during transition. It depends only on `git`, `gh`, and `ssh` at runtime.
+`btrci` is written in BTRC and schedules jobs from `.github/ci/fleet.toml` (schema 2) or legacy `.github/ci/local.json` and `ci/local.json`. At runtime it depends only on `git`, `gh`, and `ssh`.
 
 ## Commands
 
@@ -23,15 +23,15 @@ btrci job [NAME=value ...] [--cache-dir DIR] [--no-keep-on-fail] [--log PATH] --
 ## How it works
 
 - Executes jobs on clean trees across local hosts, remote SSH peers (streaming a clean `git bundle` into a throwaway worktree), Podman containers, and `btrvm` ephemeral VMs.
-- Wakes sleeping hosts on demand (`wake` or `run --wake`) using an SSH probe, UDP Wake-on-LAN (`wake.wol_mac`), or `wake.power_hook`. If a host pauses at stage-1 initrd LUKS unlock (`wake.initrd_ssh_port`), `btrci` exits with code 2 and prints the unlock `ssh -p <port>` command.
+- Wakes sleeping hosts on demand (`wake`, `run --wake`, or `exec --wake`) using an SSH probe, UDP Wake-on-LAN (`wake.wol_mac`), or `wake.power_hook`. If a host pauses at stage-1 initrd LUKS unlock (`wake.initrd_ssh_port`), `btrci` exits with code 2 and prints the unlock `ssh -p <port>` command.
 - Attaches declared `[caches.<name>]` explicitly via `--cache default`, `--cache name1,name2`, or `--no-cache` (`--cache none`), mapping them to environment variables, Podman `-v` mounts, or `btrvm run-ephemeral --share` flags.
-- Deduplicates work across rebases, amends, and concurrent runs using content-addressed input digests, shared receipts (`<git-common-dir>/btrci/trees/`, `~/.cache/btrci/receipts/`, `refs/notes/btrci`, optional `--check-github`), and atomic `fcntl.flock` in-flight log attachment.
+- Deduplicates work across rebases, amends, and concurrent runs using content-addressed input digests, shared receipts (`<git-common-dir>/btrci/trees/`, `~/.cache/btrci/receipts/`, `refs/notes/btrci`, optional `--check-github`), and atomic advisory file locks for in-flight log attachment.
 - Absorbs standalone lock, slot-semaphore, and clean-clone job scripts: `btrci lock` holds named exclusive locks or N-slot semaphores (such as two-slot `btrcc-build`), `btrci job` runs CI steps in a fresh `--no-hardlinks` clone of `HEAD`, and `btrci exec` runs ad-hoc commands on Mac, Linux PC (SSH), Podman, or `btrvm` with locks, slots, logs, and optional status publishing. Manifest jobs can also declare `lock_slots = { btrcc-build = 2 }`.
 - Stays compatible with existing `local.json` tables, `"light": true` groups, failure retraction, and `refs/btrci/<sha>` holding-ref pushes. Remote resolution checks `--remote`, `github`, the branch's tracking remote, and any `github.com` remote before falling back to `origin`.
 
 ## Device graph
 
-Configure reachable nodes in `--devices <path>`, `$BTRCI_DEVICES`, `~/.config/btrci/devices.toml`, or `/etc/btrci/devices.toml`. Without a file, `btrci` synthesizes the local host automatically.
+Configure reachable nodes in `--devices <path>`, `$BTRCI_DEVICES`, `~/.config/btrci/devices.toml`, or `/etc/btrci/devices.toml` (supports both `[nodes.*]`/`local_node` and NixOS `[hosts.*]`/`local_host`). Without a file, `btrci` synthesizes the local host automatically.
 
 ```toml
 schema = 1
@@ -89,14 +89,12 @@ jobs:
 
 ## Install, platforms, and testing
 
-The Nix flake builds on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`, and can dispatch to Windows guests through `btrvm`.
+The Nix flake builds native binaries on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`, and can dispatch to Windows guests through `btrvm`.
 
 ```sh
 nix run github:btr-apps/btrci -- plan
-btrc-build build         # compile native BTRC binary (./build/bin/btrci)
+btrc-build build         # compile native binary (./build/bin/btrci)
 btrc-build test          # BTRC unit and E2E suites
 btrc-build check         # pure-BTRC and format checks
-btrc-build task test     # pytest suite (BTRCI_DEVICES=none; pass BTRCI_BIN=./build/bin/btrci for native parity)
-btrc-build task lint     # ruff check and ruff format --check
-btrc-build task checks   # every flake check
+btrc-build task checks   # every Nix flake check
 ```

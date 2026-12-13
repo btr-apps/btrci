@@ -1,0 +1,207 @@
+//! Tests `.github/workflows/local-passes.yml` status filtering and creator trust
+//! by executing the workflow's real `run: |` script against `bash`, `jq`, and a stub `gh`.
+
+import Library.System.FileSystem;
+import Library.System.Platform;
+import Library.System.Process;
+import Library.Testing;
+
+string workflowPath() {
+	string cwd = Platform.currentDirectory();
+	return PathTools.join(PathTools.join(PathTools.join(cwd, ".github"), "workflows"), "local-passes.yml");
+}
+
+string extractRunScript(string workflowText) {
+	Vector<string> lines = Strings.split(workflowText, "\n");
+	int runIdx = -1;
+	int runIndent = 0;
+	for (int i = 0; i < lines.length; i++) {
+		string line = lines.get(i);
+		string trimmed = line.trim();
+		if (trimmed == "run: |") {
+			runIdx = i;
+			runIndent = line.indexOf("run:");
+			break;
+		}
+	}
+	if (runIdx < 0) {
+		throw "could not locate `run: |` step in local-passes.yml";
+	}
+
+	int bodyIndent = -1;
+	Vector<string> bodyLines = [];
+	for (int i = runIdx + 1; i < lines.length; i++) {
+		string line = lines.get(i);
+		if (line.trim().isEmpty()) {
+			bodyLines.push("");
+			continue;
+		}
+		int lead = 0;
+		while (lead < line.length && (line.charAt(lead) == ' ' || line.charAt(lead) == '\t')) {
+			lead = lead + 1;
+		}
+		if (lead <= runIndent) { break; }
+		if (bodyIndent < 0 || lead < bodyIndent) { bodyIndent = lead; }
+		bodyLines.push(line);
+	}
+
+	Vector<string> dedented = [];
+	for bl in bodyLines {
+		if (bl.isEmpty() || bodyIndent <= 0 || bl.length < bodyIndent) {
+			dedented.push(bl);
+		} else {
+			dedented.push(bl.substring(bodyIndent, bl.length));
+		}
+	}
+	return dedented.join("\n");
+}
+
+string extractDefaultTrustedCreator(string workflowText) {
+	Vector<string> lines = Strings.split(workflowText, "\n");
+	bool inTrusted = false;
+	for line in lines {
+		string trimmed = line.trim();
+		if (trimmed == "trusted_creator:") {
+			inTrusted = true;
+			continue;
+		}
+		if (inTrusted && trimmed.startsWith("default:")) {
+			string raw = trimmed.substring(8, trimmed.length).trim();
+			if (raw.length >= 2 && ((raw.startsWith("\"") && raw.endsWith("\"")) || (raw.startsWith("'") && raw.endsWith("'")))) {
+				raw = raw.substring(1, raw.length - 1);
+			}
+			return raw;
+		}
+	}
+	throw "trusted_creator input default missing from local-passes.yml";
+}
+
+Vector<string> runLocalPassesStep(TestDir dir, string label, string repo, JSONValue statuses, bool overrideTrusted = false, string trustedCreator = "") {
+	string workflowText = FileSystem.readText(workflowPath());
+	string script = extractRunScript(workflowText);
+	string effectiveTrusted = overrideTrusted ? trustedCreator : extractDefaultTrustedCreator(workflowText);
+
+	string caseDir = dir.mkdir(label);
+	string binDir = PathTools.join(caseDir, "bin");
+	FileSystem.mkdirp(binDir, 0o755);
+	string payloadFile = PathTools.join(caseDir, "statuses.json");
+	string githubOutput = PathTools.join(caseDir, "github_output.txt");
+	string apiLog = PathTools.join(caseDir, "gh_api.log");
+	FileSystem.writeText(payloadFile, statuses.stringify());
+	FileSystem.writeText(githubOutput, "");
+
+	string ghPath = PathTools.join(binDir, "gh");
+	FileSystem.writeText(ghPath, "#!/bin/sh\n" + f"echo \"$*\" >> {ShellWords.quote(apiLog)}\n" + f"cat {ShellWords.quote(payloadFile)}\n");
+	FileSystem.chmod(ghPath, 0o755);
+
+	string commit = "0123456789abcdef0123456789abcdef01234567";
+	int slash = repo.indexOf("/");
+	string owner = slash > 0 ? repo.substring(0, slash) : repo;
+	string oldPath = Environment.get("PATH", "");
+	Vector<string> env = [
+		f"PATH={binDir}:{oldPath}",
+		f"GITHUB_REPOSITORY={repo}",
+		f"GITHUB_REPOSITORY_OWNER={owner}",
+		f"COMMIT={commit}",
+		f"TRUSTED_CREATOR={effectiveTrusted}",
+		f"GITHUB_OUTPUT={githubOutput}"
+	];
+
+	ExecResult res = Process.run("bash", ["-euo", "pipefail", "-c", script], environment=env, stdinMode=CHILD_STDIN_NULL);
+	Expect.intEq((long long)res.code, 0LL, f"local-passes.yml script exits 0 for {repo}: {res.stderr()}");
+	Expect.contains(FileSystem.readText(apiLog), f"api repos/{repo}/commits/{commit}/statuses?per_page=100", "gh queried commit statuses API");
+
+	string outText = FileSystem.readText(githubOutput).trim();
+	Vector<string> outLines = Strings.split(outText, "\n");
+	Expect.isTrue(!outLines.isEmpty(), "GITHUB_OUTPUT has passed line");
+	string lastLine = outLines.get(outLines.length - 1);
+	Expect.isTrue(lastLine.startsWith("passed="), f"GITHUB_OUTPUT starts with passed=: {lastLine}");
+	JSONValue arr = JSONValue.parse(lastLine.substring(7, lastLine.length));
+	Expect.isTrue(arr.isArray(), "passed output is JSON array");
+	Vector<string> passed = [];
+	for (int i = 0; i < arr.length; i++) {
+		passed.push(arr.at(i).asString());
+	}
+	return passed;
+}
+
+JSONValue makeStatus(int id, string context, string state, string createdAt, string creatorLogin, bool hasCreator = true, bool hasLogin = true) {
+	JSONValue obj = JSONValue.makeObject();
+	obj.set("id", JSONValue.makeInt(id));
+	obj.set("context", JSONValue.makeString(context));
+	obj.set("state", JSONValue.makeString(state));
+	obj.set("created_at", JSONValue.makeString(createdAt));
+	if (!hasCreator) {
+		obj.set("creator", JSONValue.makeNull());
+	} else {
+		JSONValue creator = JSONValue.makeObject();
+		if (hasLogin) {
+			creator.set("login", JSONValue.makeString(creatorLogin));
+		}
+		obj.set("creator", creator);
+	}
+	return obj;
+}
+
+void testWorkflowPassesTrustedCreatorViaEnvOnly() {
+	string text = FileSystem.readText(workflowPath());
+	Expect.strEq(extractDefaultTrustedCreator(text), "schiffy91", "default trusted_creator is schiffy91");
+	Expect.contains(text, "TRUSTED_CREATOR: ${{ inputs.trusted_creator }}", "trusted_creator passed via env");
+	Expect.isFalse(extractRunScript(text).contains("${{ inputs."), "run script never interpolates inputs directly");
+}
+
+void testOrgReposTrustOwnerAccountAndRejectUntrustedCreators() {
+	var dir = TestDir("btrci-wf-orgs-");
+	JSONValue statuses = JSONValue.makeArray();
+	statuses.push(makeStatus(1, "local/linux-x86_64/checks", "success", "2026-12-13T00:00:00Z", "schiffy91"));
+	statuses.push(makeStatus(2, "local/macos-arm64/unit", "success", "2026-12-13T00:00:01Z", "schiffy91"));
+	statuses.push(makeStatus(3, "ci/unrelated", "success", "2026-12-13T00:00:02Z", "schiffy91"));
+	statuses.push(makeStatus(4, "local/linux-x86_64/spoofed", "success", "2026-12-13T00:00:03Z", "untrusted-third-party"));
+	statuses.push(makeStatus(5, "local/linux-x86_64/bot-spoof", "success", "2026-12-13T00:00:04Z", "dependabot[bot]"));
+	statuses.push(makeStatus(6, "local/linux-x86_64/null-creator", "success", "2026-12-13T00:00:05Z", "", false, false));
+	statuses.push(makeStatus(7, "local/linux-x86_64/missing-login", "success", "2026-12-13T00:00:06Z", "", true, false));
+
+	Vector<string> orgRepos = [
+		"btr-apps/btrc",
+		"btr-apps/btrci",
+		"schiffy-os/nixos",
+		"schiffy-gaming/steam-cli",
+		"schiffy-web/site"
+	];
+	for (int i = 0; i < orgRepos.length; i++) {
+		string repo = orgRepos.get(i);
+		Vector<string> passed = runLocalPassesStep(dir, f"org-{i}", repo, statuses);
+		Expect.strEq(passed.join(","), "local/linux-x86_64/checks,local/macos-arm64/unit", f"exact trusted passes for {repo}");
+	}
+}
+
+void testPersonalRepoAndCustomTrustedCreatorOverride() {
+	var dir = TestDir("btrci-wf-custom-");
+	JSONValue statuses = JSONValue.makeArray();
+	statuses.push(makeStatus(1, "local/linux-x86_64/from-owner", "success", "2026-12-13T00:00:00Z", "alice"));
+	statuses.push(makeStatus(2, "local/linux-x86_64/from-bob", "success", "2026-12-13T00:00:00Z", "bob"));
+	statuses.push(makeStatus(3, "local/linux-x86_64/from-default", "success", "2026-12-13T00:00:00Z", "schiffy91"));
+	statuses.push(makeStatus(4, "local/linux-x86_64/from-eve", "success", "2026-12-13T00:00:00Z", "eve"));
+
+	Vector<string> ownerOnly = runLocalPassesStep(dir, "owner-only", "alice/personal", statuses, true, "");
+	Expect.strEq(ownerOnly.join(","), "local/linux-x86_64/from-owner", "empty trusted_creator restricts to repo owner");
+
+	Vector<string> orgCustom = runLocalPassesStep(dir, "org-custom", "acme-org/app", statuses, true, "alice, bob");
+	Expect.strEq(orgCustom.join(","), "local/linux-x86_64/from-bob,local/linux-x86_64/from-owner", "comma-separated custom trusted_creator respected");
+}
+
+void testRetractionTiebreakAndUntrustedPoisonResistance() {
+	var dir = TestDir("btrci-wf-retract-");
+	JSONValue statuses = JSONValue.makeArray();
+	statuses.push(makeStatus(20, "local/linux-x86_64/retracted-same-sec", "failure", "2026-12-13T01:00:00Z", "schiffy91"));
+	statuses.push(makeStatus(19, "local/linux-x86_64/retracted-same-sec", "success", "2026-12-13T01:00:00Z", "schiffy91"));
+	statuses.push(makeStatus(22, "local/linux-x86_64/retracted-later", "failure", "2026-12-13T01:05:00Z", "schiffy91"));
+	statuses.push(makeStatus(21, "local/linux-x86_64/retracted-later", "success", "2026-12-13T01:00:00Z", "schiffy91"));
+	statuses.push(makeStatus(30, "local/linux-x86_64/kept", "failure", "2026-12-13T02:00:00Z", "untrusted-actor"));
+	statuses.push(makeStatus(25, "local/linux-x86_64/kept", "success", "2026-12-13T01:00:00Z", "schiffy91"));
+
+	Vector<string> passed = runLocalPassesStep(dir, "retract", "btr-apps/btrc", statuses);
+	Expect.strEq(passed.join(","), "local/linux-x86_64/kept", "retractions take effect and untrusted failure cannot poison");
+}
+
+int main() { return TestSuite("LocalPassesWorkflow").add("workflow passes trusted_creator via env only", testWorkflowPassesTrustedCreatorViaEnvOnly).add("org repos trust owner account and reject untrusted creators", testOrgReposTrustOwnerAccountAndRejectUntrustedCreators).add("personal repo and custom trusted_creator override", testPersonalRepoAndCustomTrustedCreatorOverride).add("retraction tiebreak and untrusted poison resistance", testRetractionTiebreakAndUntrustedPoisonResistance).run(); }

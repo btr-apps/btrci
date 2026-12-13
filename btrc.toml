@@ -28,20 +28,14 @@ pure_roots = ["src", "tests/btrc"]
 max_class_loc = 2000
 warn_class_loc = 500
 
-[task.test]
-description = "Run the Python pytest suite without real devices"
-cmd = ["pytest", "-q"]
-env = { BTRCI_DEVICES = "none" }
-
-[task.lint]
-description = "Run ruff lint and format checks"
-cmd = ["sh", "-c", "ruff check src tests && ruff format --check src tests"]
-
 [task.checks]
-description = "Build every flake check"
+description = "Build every Nix flake check"
 cmd = [".github/ci/checks.sh"]
 
+[task.format]
+description = "Format all BTRC sources in place"
+cmd = ["btrc-format", "write", "src", "tests/btrc"]
+
 [task.plan]
-description = "Print the btrci plan for HEAD"
-cmd = ["python3", "-P", "-m", "btrci", "plan"]
-env = { PYTHONPATH = "src" }
+description = "Build btrci and print the execution plan for HEAD"
+cmd = ["sh", "-c", "btrc-build build && ./build/bin/btrci plan"]

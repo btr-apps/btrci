@@ -1,20 +1,22 @@
 # btrci against a repository of its own and a stand-in for `gh` that writes down what it is asked to post,
 # then a job table against the workflow that reads it: by default this repository's, or a caller's own.
-{ pkgs, tool ? null, table ? ../.github/ci/local.json, workflow ? ../.github/workflows/checks.yml, jobs ? [ "checks" ] }:
+{ pkgs, tool ? null, btrc ? null, table ? ../.github/ci/local.json, workflow ? ../.github/workflows/checks.yml, jobs ? [ "checks" ] }:
 let
-  src = pkgs.lib.fileset.toSource {
-    root = ./..;
-    fileset = pkgs.lib.fileset.unions [
-      ../src
-    ];
-  };
-  toolPath = if tool != null then tool else "${src}/src/btrci/__main__.py";
+  resolvedTool =
+    if tool != null then tool
+    else if btrc != null then import ../package.nix { inherit pkgs btrc; }
+    else throw "tests/btrci.nix: pass `tool = btrci.packages.<system>.btrci` (or `btrc`)";
 in
-pkgs.runCommand "btrci" { nativeBuildInputs = [ pkgs.git pkgs.python3 ]; } ''
+pkgs.runCommand "btrci" { nativeBuildInputs = [ pkgs.git pkgs.jq ]; } ''
   set -eu
   export HOME=$TMPDIR/home FLAG=$TMPDIR/flag POSTED=$TMPDIR/posted ORIGIN=$TMPDIR/origin.git BTRCI_DEVICES=none
   mkdir -p "$HOME" $TMPDIR/bin
-  tool() { python3 -P ${toolPath} "$@"; }
+  if [ -d "${resolvedTool}" ] && [ -x "${resolvedTool}/bin/btrci" ]; then
+    TOOL_BIN="${resolvedTool}/bin/btrci"
+  else
+    TOOL_BIN="${resolvedTool}"
+  fi
+  tool() { "$TOOL_BIN" "$@"; }
   fail() { echo "FAIL: $1" >&2; exit 1; }
   cat > $TMPDIR/bin/gh <<'GH'
   #!/bin/sh
@@ -30,7 +32,9 @@ pkgs.runCommand "btrci" { nativeBuildInputs = [ pkgs.git pkgs.python3 ]; } ''
   git init -q --bare "$ORIGIN"
   git init -q $TMPDIR/work && cd $TMPDIR/work
   git remote add origin git@github.com:owner/project.git
-  here=$(python3 -c 'import platform; print(("macos" if platform.system() == "Darwin" else platform.system().lower()) + "-" + platform.machine().lower())')
+  os_raw=$(uname -s | tr '[:upper:]' '[:lower:]')
+  if [ "$os_raw" = "darwin" ]; then os_name=macos; else os_name=$os_raw; fi
+  here="$os_name-$(uname -m | tr '[:upper:]' '[:lower:]')"
   mkdir ci
   cat > ci/local.json <<JSON
   { "jobs": {
@@ -153,8 +157,8 @@ pkgs.runCommand "btrci" { nativeBuildInputs = [ pkgs.git pkgs.python3 ]; } ''
   echo "The workflow skips exactly what the table names, and runs the same commands"
   table=${table} workflow=${workflow}
   for job in ${toString jobs}; do
-    run=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["jobs"][sys.argv[2]]["run"])' $table $job)
-    where=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["jobs"][sys.argv[2]]["platform"])' $table $job)
+    run=$(jq -r --arg job "$job" '.jobs[$job].run' "$table")
+    where=$(jq -r --arg job "$job" '.jobs[$job].platform' "$table")
     grep -qF "run: $run" $workflow || fail "the workflow does not run '$run' for $job"
     test "$(grep -cF "'local/$where/$job'" $workflow)" = 2 || fail "the workflow does not skip $job on local/$where/$job at the step and at the job"
   done

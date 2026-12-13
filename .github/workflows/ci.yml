@@ -16,44 +16,24 @@ jobs:
     permissions:
       statuses: read
 
-  lint:
+  checks-linux-x64:
     needs: local
-    if: ${{ !contains(fromJSON(needs.local.outputs.passed), 'local/linux-x86_64/lint') }}
+    if: ${{ !contains(fromJSON(needs.local.outputs.passed), 'local/linux-x86_64/checks-linux-x64') }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - run: pip install ruff
-      - name: lint
-        if: ${{ !contains(fromJSON(needs.local.outputs.passed), 'local/linux-x86_64/lint') }}
-        run: ruff check src tests && ruff format --check src tests
+      - uses: DeterminateSystems/nix-installer-action@v16
+      - name: checks
+        if: ${{ !contains(fromJSON(needs.local.outputs.passed), 'local/linux-x86_64/checks-linux-x64') }}
+        run: .github/ci/checks.sh
 
-  pytest-linux-x64:
+  checks-macos-arm64:
     needs: local
-    if: ${{ !contains(fromJSON(needs.local.outputs.passed), 'local/linux-x86_64/pytest-linux-x64') }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - run: pip install pytest
-      - name: pytest
-        if: ${{ !contains(fromJSON(needs.local.outputs.passed), 'local/linux-x86_64/pytest-linux-x64') }}
-        run: pytest -q
-
-  pytest-macos-arm64:
-    needs: local
-    if: ${{ !contains(fromJSON(needs.local.outputs.passed), 'local/macos-arm64/pytest-macos-arm64') }}
+    if: ${{ !contains(fromJSON(needs.local.outputs.passed), 'local/macos-arm64/checks-macos-arm64') }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - run: pip install pytest
-      - name: pytest
-        if: ${{ !contains(fromJSON(needs.local.outputs.passed), 'local/macos-arm64/pytest-macos-arm64') }}
-        run: pytest -q
+      - uses: DeterminateSystems/nix-installer-action@v16
+      - name: checks
+        if: ${{ !contains(fromJSON(needs.local.outputs.passed), 'local/macos-arm64/checks-macos-arm64') }}
+        run: .github/ci/checks.sh
