@@ -65,7 +65,7 @@ capabilities = { os = ["windows"], arch = ["x86_64"], isolation = ["vm-ephemeral
 
 ## GitHub Actions integration
 
-`.github/workflows/local-passes.yml` reads commit statuses posted by the repository owner and outputs passing `local/*` contexts as JSON:
+`.github/workflows/local-passes.yml` reads commit statuses posted by the repository owner or `inputs.trusted_creator` (defaulting to `schiffy91` so organization-owned repos trust the owner's account) and outputs passing `local/*` contexts as JSON:
 
 ```yaml
 jobs:
@@ -89,7 +89,7 @@ The Nix flake builds on `x86_64-linux`, `aarch64-linux`, and `aarch64-darwin`, a
 
 ```sh
 nix run github:btr-apps/btrci -- plan
-btrc-build test     # pytest suite (BTRCI_DEVICES=none)
-btrc-build lint     # ruff check and ruff format --check
-btrc-build checks   # every flake check
+btrc-build task test     # pytest suite (BTRCI_DEVICES=none)
+btrc-build task lint     # ruff check and ruff format --check
+btrc-build task checks   # every flake check
 ```

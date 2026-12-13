@@ -5,14 +5,55 @@ from __future__ import annotations
 import json
 import subprocess
 import time
+from collections.abc import Iterable
 from typing import Any
 
 from btrci.dedupe import ReceiptStore
 from btrci.git_ops import GitRepo
 
+ORG_TRUSTED_CREATORS: dict[str, tuple[str, ...]] = {
+    "btr-apps": ("schiffy91",),
+    "schiffy-os": ("schiffy91",),
+    "schiffy-gaming": ("schiffy91",),
+    "schiffy-web": ("schiffy91",),
+}
+
 
 class GitHubError(RuntimeError):
     """Raised when `gh api` fails during publish or retract."""
+
+
+def _split_logins(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    return tuple(part.strip() for part in raw.split(",") if part.strip())
+
+
+def trusted_status_creators(
+    repo: str,
+    *,
+    owner: str | None = None,
+    trusted_creators: Iterable[str] = (),
+) -> frozenset[str]:
+    """Return GitHub logins trusted to author `local/*` commit statuses for `repo`.
+
+    Organization-owned repositories cannot appear as `.creator.login` on a commit status
+    (GitHub records the user account that posted the status), so known owner organizations
+    automatically trust their owner account unless overridden by an explicit `owner`.
+    """
+    repo_owner = repo.split("/", 1)[0].strip() if "/" in repo else ""
+    allowed: set[str] = set()
+    if repo_owner:
+        allowed.add(repo_owner)
+    explicit_owners = _split_logins(owner)
+    allowed.update(explicit_owners)
+    for item in trusted_creators:
+        allowed.update(_split_logins(item))
+    if repo_owner in ORG_TRUSTED_CREATORS and (
+        not explicit_owners or explicit_owners == (repo_owner,)
+    ):
+        allowed.update(ORG_TRUSTED_CREATORS[repo_owner])
+    return frozenset(allowed)
 
 
 def post_status(
@@ -46,8 +87,9 @@ def query_passed_statuses(
     commit: str,
     *,
     owner: str | None = None,
+    trusted_creators: Iterable[str] = (),
 ) -> set[str]:
-    """Query GitHub for owner-authored passing `local/*` statuses on `commit`.
+    """Query GitHub for trusted passing `local/*` statuses on `commit`.
 
     Fails soft (returns empty set) when offline or `gh` is unavailable so local
     planning and execution never block on GitHub API reachability.
@@ -70,25 +112,32 @@ def query_passed_statuses(
     if not isinstance(statuses, list):
         return set()
 
-    expected_owner = owner or (repo.split("/", 1)[0] if "/" in repo else "")
-    latest_by_context: dict[str, tuple[str, str]] = {}
+    allowed_creators = trusted_status_creators(
+        repo,
+        owner=owner,
+        trusted_creators=trusted_creators,
+    )
+    latest_by_context: dict[str, tuple[str, int, str]] = {}
     for item in statuses:
         if not isinstance(item, dict):
             continue
-        context = str(item.get("context", ""))
-        if not context.startswith("local/"):
+        context = item.get("context")
+        if not isinstance(context, str) or not context.startswith("local/"):
             continue
         creator = item.get("creator")
-        login = str(creator.get("login", "")) if isinstance(creator, dict) else ""
-        if expected_owner and login and login != expected_owner:
+        raw_login = creator.get("login") if isinstance(creator, dict) else None
+        login = raw_login if isinstance(raw_login, str) else ""
+        if allowed_creators and login not in allowed_creators:
             continue
         created_at = str(item.get("created_at", ""))
+        raw_id = item.get("id", 0)
+        status_id = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else 0
         state = str(item.get("state", ""))
         prev = latest_by_context.get(context)
-        if prev is None or created_at >= prev[0]:
-            latest_by_context[context] = (created_at, state)
+        if prev is None or (created_at, status_id) >= (prev[0], prev[1]):
+            latest_by_context[context] = (created_at, status_id, state)
 
-    return {ctx for ctx, (_, state) in latest_by_context.items() if state == "success"}
+    return {ctx for ctx, (_, _, state) in latest_by_context.items() if state == "success"}
 
 
 def publish_commit(

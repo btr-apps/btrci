@@ -2,8 +2,10 @@ name: local passes
 
 # What the owner's machines already passed for this commit: the one pushed, or the head of a pull request.
 # `btrci push` posts each pass as a commit status `local/<platform>/<job>` before the branch moves; this
-# reads them and trusts only the ones the repository's owner posted. A caller skips a job whose status is in
-# `passed`:
+# reads them and trusts only the ones posted by the repository owner or `inputs.trusted_creator` (default:
+# `schiffy91`, so organization-owned repositories under `btr-apps`, `schiffy-os`, `schiffy-gaming`, and
+# `schiffy-web` trust the owner's user account without extra caller inputs). A caller skips a job whose
+# status is in `passed`:
 #
 #   jobs:
 #     local:
@@ -15,9 +17,15 @@ name: local passes
 #       if: ${{ !contains(fromJSON(needs.local.outputs.passed), 'local/linux-x86_64/checks') }}
 on:
   workflow_call:
+    inputs:
+      trusted_creator:
+        description: Additional GitHub login(s) (comma-separated) trusted to post `local/*` statuses for organization-owned repositories
+        required: false
+        type: string
+        default: schiffy91
     outputs:
       passed:
-        description: JSON array of the `local/<platform>/<job>` contexts whose latest status, from the owner, is success
+        description: JSON array of the `local/<platform>/<job>` contexts whose latest status, from a trusted creator, is success
         value: ${{ jobs.read.outputs.passed }}
 
 jobs:
@@ -32,6 +40,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}  # for a pull request GITHUB_SHA is the merge, which nobody tested
+          TRUSTED_CREATOR: ${{ inputs.trusted_creator }}
         run: |
-          passed=$(gh api "repos/$GITHUB_REPOSITORY/commits/$COMMIT/statuses?per_page=100" | jq -c --arg owner "$GITHUB_REPOSITORY_OWNER" '[.[] | select(.creator.login == $owner and (.context | startswith("local/")))] | group_by(.context) | map(max_by(.created_at) | select(.state == "success") | .context)')
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/commits/$COMMIT/statuses?per_page=100" | jq -c \
+            --arg owner "$GITHUB_REPOSITORY_OWNER" \
+            --arg trusted "$TRUSTED_CREATOR" \
+            '([ $owner ] + ($trusted | split(",") | map(gsub("^\\s+|\\s+$"; ""))) | map(select(length > 0)) | unique) as $allowed
+            | [.[] | select((((.creator? | objects | .login?) // null) as $login | ($login | type) == "string" and ($allowed | index($login) != null)) and ((.context | type) == "string" and (.context | startswith("local/"))))]
+            | group_by(.context)
+            | map(max_by([.created_at, (.id // 0)]) | select(.state == "success") | .context)')
           printf 'passed=%s\n' "$passed" | tee -a "$GITHUB_OUTPUT"

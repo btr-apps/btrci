@@ -159,5 +159,7 @@ pkgs.runCommand "btrci" { nativeBuildInputs = [ pkgs.git pkgs.python3 ]; } ''
     test "$(grep -cF "'local/$where/$job'" $workflow)" = 2 || fail "the workflow does not skip $job on local/$where/$job at the step and at the job"
   done
   grep -qF 'github.event.pull_request.head.sha || github.sha' ${../.github/workflows/local-passes.yml} || fail "the statuses are not read from a pull request's head commit"
+  grep -qF 'trusted_creator:' ${../.github/workflows/local-passes.yml} || fail "local-passes.yml does not declare the trusted_creator input"
+  grep -qF 'TRUSTED_CREATOR: ''${{ inputs.trusted_creator }}' ${../.github/workflows/local-passes.yml} || fail "local-passes.yml does not pass trusted_creator via env"
   touch $out
 ''

@@ -6,6 +6,7 @@ import os
 import socket
 import tomllib
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -131,7 +132,12 @@ class DeviceNode:
             return False
         if self.ram_gib > 0 and self.ram_gib < need_ram:
             return False
-        if job.vm_image and self.kind == "btrvm" and self.vm_image and self.vm_image != job.vm_image:
+        if (
+            job.vm_image
+            and self.kind == "btrvm"
+            and self.vm_image
+            and self.vm_image != job.vm_image
+        ):
             return False
         for key, wanted in job.requires.items():
             actual = self.capabilities.get(key)
@@ -376,13 +382,17 @@ class DeviceGraph:
         *,
         actor: str = "",
         trusted_owner: str = "",
+        trusted_actors: Iterable[str] = (),
         targets: tuple[str, ...] = (),
         allow_wakeable: bool = True,
     ) -> DeviceNode | None:
         """Select the best reachable node matching job capabilities and trust tier."""
+        allowed_actors = {a.strip() for a in trusted_actors if a and a.strip()}
+        if trusted_owner:
+            allowed_actors.update(part.strip() for part in trusted_owner.split(",") if part.strip())
         eligible: list[tuple[tuple[int, int, int, int, int, str], DeviceNode]] = []
         for node in self.nodes.values():
-            if trusted_owner and actor and actor != trusted_owner and node.tier == "owned":
+            if allowed_actors and actor and actor not in allowed_actors and node.tier == "owned":
                 continue
             if not self.can_schedule_node(node, allow_wakeable=allow_wakeable):
                 continue
@@ -421,6 +431,71 @@ class DeviceGraph:
         return eligible[0][1]
 
 
+def _parse_host_catalog_nodes(
+    raw_hosts: dict[str, Any],
+    local_host: str,
+    path: Path,
+) -> dict[str, DeviceNode]:
+    """Parse NixOS fleet catalog `[hosts.<name>]` entries into `DeviceNode`s."""
+    nodes: dict[str, DeviceNode] = {}
+    for name, entry in raw_hosts.items():
+        if not isinstance(entry, dict):
+            raise DeviceGraphError(f"btrci: {path}: host '{name}' must be a table")
+        enabled = bool(entry.get("enabled", True))
+        is_local = name == local_host or name == socket.gethostname()
+        if is_local:
+            transport = "local"
+        else:
+            ssh_host = str(entry.get("ssh_host") or entry.get("lan_ip") or name)
+            ssh_user = str(entry.get("ssh_user") or "")
+            ssh_port = int(entry.get("ssh_port", 22))
+            user_part = f"{ssh_user}@" if ssh_user else ""
+            port_part = f":{ssh_port}" if ssh_port != 22 else ""
+            transport = f"ssh://{user_part}{ssh_host}{port_part}"
+
+        raw_wake = entry.get("wake", {})
+        if not isinstance(raw_wake, dict):
+            raise DeviceGraphError(f"btrci: {path}: host '{name}'.wake must be a table")
+        initrd_raw = entry.get("initrd_ssh_port", raw_wake.get("initrd_ssh_port"))
+        initrd_port = int(initrd_raw) if initrd_raw and int(initrd_raw) > 0 else None
+        hook_cmd = raw_wake.get("power_hook_command", ())
+        power_hook = (
+            " ".join(str(x) for x in hook_cmd)
+            if isinstance(hook_cmd, list) and hook_cmd
+            else str(raw_wake.get("power_hook", ""))
+        )
+        wake = (
+            WakeConfig(
+                wol_mac=str(raw_wake.get("wol_mac", "")),
+                broadcast=str(
+                    raw_wake.get("wol_broadcast") or raw_wake.get("broadcast") or "255.255.255.255"
+                ),
+                wol_port=int(raw_wake.get("wol_port", 9)),
+                ssh_port=int(entry.get("ssh_port", raw_wake.get("ssh_port", 22))),
+                initrd_ssh_port=initrd_port,
+                power_hook=power_hook,
+            )
+            if enabled
+            else WakeConfig()
+        )
+        raw_caps = entry.get("capabilities", {})
+        if not isinstance(raw_caps, dict):
+            raise DeviceGraphError(f"btrci: {path}: host '{name}'.capabilities must be a table")
+        nodes[str(name)] = DeviceNode(
+            name=str(name),
+            kind="host",
+            transport=transport,
+            tier=str(entry.get("tier", "owned")),
+            cpus=int(entry.get("cpus", 4)),
+            ram_gib=int(entry.get("ram_gib", 16)),
+            online=enabled,
+            locks=tuple(str(x) for x in entry.get("locks", ())),
+            capabilities=_normalize_capabilities(raw_caps),
+            wake=wake,
+        )
+    return nodes
+
+
 def load_devices_toml(path: Path) -> DeviceGraph:
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8"))
@@ -428,65 +503,70 @@ def load_devices_toml(path: Path) -> DeviceGraph:
         raise DeviceGraphError(f"btrci: could not read devices file {path}: {exc}") from exc
 
     raw_nodes = data.get("nodes")
-    if not isinstance(raw_nodes, dict) or not raw_nodes:
+    raw_hosts = data.get("hosts")
+    if isinstance(raw_nodes, dict) and raw_nodes:
+        nodes: dict[str, DeviceNode] = {}
+        for name, entry in raw_nodes.items():
+            if not isinstance(entry, dict):
+                raise DeviceGraphError(f"btrci: {path}: node '{name}' must be a table")
+            raw_wake = entry.get("wake", {})
+            if not isinstance(raw_wake, dict):
+                raise DeviceGraphError(f"btrci: {path}: node '{name}'.wake must be a table")
+            wake = WakeConfig(
+                wol_mac=str(raw_wake.get("wol_mac", raw_wake.get("wolMac", ""))),
+                broadcast=str(raw_wake.get("broadcast", "255.255.255.255")),
+                wol_port=int(raw_wake.get("wol_port", 9)),
+                ssh_port=int(raw_wake.get("ssh_port", 22)),
+                initrd_ssh_port=(
+                    int(raw_wake["initrd_ssh_port"])
+                    if raw_wake.get("initrd_ssh_port") is not None
+                    else (
+                        int(raw_wake["initrdSshPort"])
+                        if raw_wake.get("initrdSshPort") is not None
+                        else None
+                    )
+                ),
+                power_hook=str(raw_wake.get("power_hook", raw_wake.get("powerHook", ""))),
+                unlock_session_cmd=str(
+                    raw_wake.get("unlock_session_cmd", "sudo -n loginctl unlock-sessions")
+                ),
+            )
+            raw_caps = entry.get("capabilities", {})
+            if not isinstance(raw_caps, dict):
+                raise DeviceGraphError(f"btrci: {path}: node '{name}'.capabilities must be a table")
+            nodes[str(name)] = DeviceNode(
+                name=str(name),
+                kind=str(entry.get("kind", "host")),
+                transport=str(entry.get("transport", "local")),
+                parent=str(entry.get("parent", "")),
+                tier=str(entry.get("tier", "owned")),
+                cpus=int(entry.get("cpus", 4)),
+                ram_gib=int(entry.get("ram_gib", 16)),
+                online=bool(entry.get("online", True)),
+                locks=tuple(str(x) for x in entry.get("locks", ())),
+                capabilities=_normalize_capabilities(raw_caps),
+                wake=wake,
+                work_root=str(entry.get("work_root", "~/.cache/btrci/work")),
+                caches={str(k): str(v) for k, v in entry.get("caches", {}).items()},
+                direct=bool(entry.get("direct", True)),
+                image=str(entry.get("image", "")),
+                image_digest=str(entry.get("image_digest", "")),
+                bind_mounts=tuple(str(x) for x in entry.get("bind_mounts", ())),
+                extra_args=tuple(str(x) for x in entry.get("extra_args", ())),
+                container_shell=str(entry.get("container_shell", "sh")),
+                vm_dir=str(entry.get("vm_dir", "")),
+                vm_image=str(entry.get("vm_image", "")),
+                checkpoint=str(entry.get("checkpoint", "")),
+                checkpoint_digest=str(entry.get("checkpoint_digest", "")),
+                guest_shell=str(entry.get("guest_shell", "sh")),
+                shared_caches=tuple(str(x) for x in entry.get("shared_caches", ())),
+            )
+        local_node = str(data.get("local_node", ""))
+    elif isinstance(raw_hosts, dict) and raw_hosts:
+        local_node = str(data.get("local_node") or data.get("local_host") or "")
+        nodes = _parse_host_catalog_nodes(raw_hosts, local_node, path)
+    else:
         raise DeviceGraphError(f"btrci: {path}: expected non-empty [nodes] table")
-
-    nodes: dict[str, DeviceNode] = {}
-    for name, entry in raw_nodes.items():
-        if not isinstance(entry, dict):
-            raise DeviceGraphError(f"btrci: {path}: node '{name}' must be a table")
-        raw_wake = entry.get("wake", {})
-        if not isinstance(raw_wake, dict):
-            raise DeviceGraphError(f"btrci: {path}: node '{name}'.wake must be a table")
-        wake = WakeConfig(
-            wol_mac=str(raw_wake.get("wol_mac", raw_wake.get("wolMac", ""))),
-            broadcast=str(raw_wake.get("broadcast", "255.255.255.255")),
-            wol_port=int(raw_wake.get("wol_port", 9)),
-            ssh_port=int(raw_wake.get("ssh_port", 22)),
-            initrd_ssh_port=(
-                int(raw_wake["initrd_ssh_port"])
-                if raw_wake.get("initrd_ssh_port") is not None
-                else (
-                    int(raw_wake["initrdSshPort"])
-                    if raw_wake.get("initrdSshPort") is not None
-                    else None
-                )
-            ),
-            power_hook=str(raw_wake.get("power_hook", raw_wake.get("powerHook", ""))),
-            unlock_session_cmd=str(
-                raw_wake.get("unlock_session_cmd", "sudo -n loginctl unlock-sessions")
-            ),
-        )
-        raw_caps = entry.get("capabilities", {})
-        if not isinstance(raw_caps, dict):
-            raise DeviceGraphError(f"btrci: {path}: node '{name}'.capabilities must be a table")
-        nodes[str(name)] = DeviceNode(
-            name=str(name),
-            kind=str(entry.get("kind", "host")),
-            transport=str(entry.get("transport", "local")),
-            parent=str(entry.get("parent", "")),
-            tier=str(entry.get("tier", "owned")),
-            cpus=int(entry.get("cpus", 4)),
-            ram_gib=int(entry.get("ram_gib", 16)),
-            online=bool(entry.get("online", True)),
-            locks=tuple(str(x) for x in entry.get("locks", ())),
-            capabilities=_normalize_capabilities(raw_caps),
-            wake=wake,
-            work_root=str(entry.get("work_root", "~/.cache/btrci/work")),
-            caches={str(k): str(v) for k, v in entry.get("caches", {}).items()},
-            direct=bool(entry.get("direct", True)),
-            image=str(entry.get("image", "")),
-            image_digest=str(entry.get("image_digest", "")),
-            bind_mounts=tuple(str(x) for x in entry.get("bind_mounts", ())),
-            extra_args=tuple(str(x) for x in entry.get("extra_args", ())),
-            container_shell=str(entry.get("container_shell", "sh")),
-            vm_dir=str(entry.get("vm_dir", "")),
-            vm_image=str(entry.get("vm_image", "")),
-            checkpoint=str(entry.get("checkpoint", "")),
-            checkpoint_digest=str(entry.get("checkpoint_digest", "")),
-            guest_shell=str(entry.get("guest_shell", "sh")),
-            shared_caches=tuple(str(x) for x in entry.get("shared_caches", ())),
-        )
 
     edges: list[GraphEdge] = []
     for raw_edge in data.get("edges", ()):
@@ -503,7 +583,7 @@ def load_devices_toml(path: Path) -> DeviceGraph:
     return DeviceGraph(
         nodes=nodes,
         edges=tuple(edges),
-        local_node=str(data.get("local_node", "")),
+        local_node=local_node,
         configured=True,
         source_path=path,
     )

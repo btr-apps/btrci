@@ -144,6 +144,29 @@ def test_github_commit_status_dedupe_checks_owner(git_repo_env: dict[str, Any], 
     )
     assert json.loads(p_untrusted.stdout)["plan"][0]["action"] == "dispatch"
 
+    # Missing / null creator must be ignored (never bypasses creator verification)
+    gh_responses.write_text(
+        json.dumps(
+            [
+                {
+                    "context": f"local/{plat}/full",
+                    "state": "success",
+                    "created_at": "2026-12-06T00:00:30Z",
+                    "creator": None,
+                },
+                {
+                    "context": f"local/{plat}/full",
+                    "state": "success",
+                    "created_at": "2026-12-06T00:00:45Z",
+                    "creator": {},
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    p_null = run_cli(work, ["plan", "--check-github", "--json", "full"], extra_env=env, check=True)
+    assert json.loads(p_null.stdout)["plan"][0]["action"] == "dispatch"
+
     # Owner-authored success status triggers dedupe hit!
     gh_responses.write_text(
         json.dumps(
@@ -162,6 +185,100 @@ def test_github_commit_status_dedupe_checks_owner(git_repo_env: dict[str, Any], 
     row = json.loads(p_owner.stdout)["plan"][0]
     assert row["action"] == "skip-cached"
     assert row["dedupe_source"] == "github-status"
+
+
+def test_github_commit_status_dedupe_trusts_owner_account_on_org_repos(
+    git_repo_env: dict[str, Any], run_cli
+) -> None:
+    work: Path = git_repo_env["work"]
+    env = dict(git_repo_env["env"])
+    gh_responses: Path = git_repo_env["gh_responses"]
+    os_name, arch = current_os_arch()
+    plat = current_platform()
+
+    (work / ".github/ci").mkdir(parents=True, exist_ok=True)
+    for org in ("btr-apps", "schiffy-os", "schiffy-gaming", "schiffy-web"):
+        (work / ".github/ci/fleet.toml").write_text(
+            f"""schema = 2
+repo = "{org}/sample"
+
+[jobs.full]
+run = "true"
+requires = {{ os = "{os_name}", arch = "{arch}", isolation = "bare-metal" }}
+""",
+            encoding="utf-8",
+        )
+        git(work, "add", ".github/ci/fleet.toml", env=env)
+        git(work, "commit", "-qm", f"org {org}", env=env)
+
+        # Untrusted third-party creator is rejected on org repo
+        gh_responses.write_text(
+            json.dumps(
+                [
+                    {
+                        "id": 10,
+                        "context": f"local/{plat}/full",
+                        "state": "success",
+                        "created_at": "2026-12-13T00:00:00Z",
+                        "creator": {"login": "untrusted-contributor"},
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        p_bad = run_cli(
+            work, ["plan", "--check-github", "--json", "full"], extra_env=env, check=True
+        )
+        assert json.loads(p_bad.stdout)["plan"][0]["action"] == "dispatch"
+
+        # Owner account `schiffy91` is trusted even without explicit `trusted_owner`
+        gh_responses.write_text(
+            json.dumps(
+                [
+                    {
+                        "id": 11,
+                        "context": f"local/{plat}/full",
+                        "state": "success",
+                        "created_at": "2026-12-13T00:00:00Z",
+                        "creator": {"login": "schiffy91"},
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        p_ok = run_cli(
+            work, ["plan", "--check-github", "--json", "full"], extra_env=env, check=True
+        )
+        row = json.loads(p_ok.stdout)["plan"][0]
+        assert row["action"] == "skip-cached"
+        assert row["dedupe_source"] == "github-status"
+
+        # Same-second retraction with higher status id (returned first by GitHub API) revokes pass
+        gh_responses.write_text(
+            json.dumps(
+                [
+                    {
+                        "id": 12,
+                        "context": f"local/{plat}/full",
+                        "state": "failure",
+                        "created_at": "2026-12-13T00:00:00Z",
+                        "creator": {"login": "schiffy91"},
+                    },
+                    {
+                        "id": 11,
+                        "context": f"local/{plat}/full",
+                        "state": "success",
+                        "created_at": "2026-12-13T00:00:00Z",
+                        "creator": {"login": "schiffy91"},
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        p_retracted = run_cli(
+            work, ["plan", "--check-github", "--json", "full"], extra_env=env, check=True
+        )
+        assert json.loads(p_retracted.stdout)["plan"][0]["action"] == "dispatch"
 
 
 def test_inflight_lease_dedupe_concurrent_subprocesses(

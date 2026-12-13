@@ -28,7 +28,7 @@ from btrci.dedupe import (
 from btrci.devices import DeviceGraph, DeviceNode
 from btrci.executors import execute_on_node
 from btrci.git_ops import GitRepo, current_platform
-from btrci.github import query_passed_statuses, retract_published
+from btrci.github import query_passed_statuses, retract_published, trusted_status_creators
 from btrci.manifest import JobSpec, Manifest
 from btrci.wake import WakeResult, wake_node
 
@@ -264,6 +264,7 @@ def build_plan(
     trusted_owner = manifest.trusted_owner or (
         repo_slug.split("/", 1)[0] if "/" in repo_slug else ""
     )
+    trusted_actors = trusted_status_creators(repo_slug, owner=manifest.trusted_owner or None)
 
     items: list[PlannedJob] = []
     for job in ordered_jobs:
@@ -271,6 +272,7 @@ def build_plan(
             job,
             actor=actor,
             trusted_owner=trusted_owner,
+            trusted_actors=trusted_actors,
             targets=targets,
             allow_wakeable=True,
         )

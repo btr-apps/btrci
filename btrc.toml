@@ -1,12 +1,20 @@
 manifest-version = 1
 
-# btrci is Python; this manifest only names its tasks for btrc-build.
+# btrci is still Python until the btrc rewrite (btr-apps/btrci#2); this manifest
+# names its tasks for btrc-build and disables .btrc-only static checks for now.
 [package]
 name = "btrci"
 
+[checks]
+format = false
+pure_btrc = false
+max_class_loc = 0
+warn_class_loc = 0
+
 [task.test]
 description = "Run the pytest suite without real devices"
-cmd = ["sh", "-c", "BTRCI_DEVICES=none pytest -q"]
+cmd = ["pytest", "-q"]
+env = { BTRCI_DEVICES = "none" }
 
 [task.lint]
 description = "Run ruff lint and format checks"
@@ -18,4 +26,5 @@ cmd = [".github/ci/checks.sh"]
 
 [task.plan]
 description = "Print the btrci plan for HEAD"
-cmd = ["sh", "-c", "PYTHONPATH=src python3 -P -m btrci plan"]
+cmd = ["python3", "-P", "-m", "btrci", "plan"]
+env = { PYTHONPATH = "src" }

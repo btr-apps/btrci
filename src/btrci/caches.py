@@ -93,9 +93,7 @@ def parse_cache_selection(
 
     if "default" in lowered:
         if len(set(lowered)) > 1:
-            raise CacheError(
-                "btrci: --cache default cannot be combined with specific cache names"
-            )
+            raise CacheError("btrci: --cache default cannot be combined with specific cache names")
         return CacheSelection(mode="default")
 
     deduped = tuple(dict.fromkeys(tokens))

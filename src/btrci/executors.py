@@ -102,9 +102,7 @@ def build_podman_argv(
 ) -> list[str]:
     """Build `podman run --rm ...` argv with workspace, node bind mounts, and selected caches."""
     binary = (
-        podman_bin
-        or env.get("BTRCI_PODMAN_BIN")
-        or os.environ.get("BTRCI_PODMAN_BIN", "podman")
+        podman_bin or env.get("BTRCI_PODMAN_BIN") or os.environ.get("BTRCI_PODMAN_BIN", "podman")
     )
     argv = [binary, "run", "--rm"]
     argv.extend(node.extra_args)
@@ -248,9 +246,7 @@ def execute_on_node(
             env=env_source,
         )
         inner_cmd = " ".join(
-            '"$RUN_DIR:/workspace"'
-            if part == "__BTRCI_WORKDIR__:/workspace"
-            else shlex.quote(part)
+            '"$RUN_DIR:/workspace"' if part == "__BTRCI_WORKDIR__:/workspace" else shlex.quote(part)
             for part in argv
         )
     elif node.kind == "btrvm":

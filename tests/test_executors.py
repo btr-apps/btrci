@@ -10,7 +10,7 @@ from typing import Any
 
 from btrci.caches import parse_cache_selection, resolve_job_caches
 from btrci.devices import load_devices_toml
-from btrci.executors import build_podman_argv, build_btrvm_argv, execute_on_node
+from btrci.executors import build_btrvm_argv, build_podman_argv, execute_on_node
 from btrci.git_ops import GitRepo
 from btrci.manifest import load_fleet_toml
 from conftest import git, make_python_executable

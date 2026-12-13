@@ -16,7 +16,7 @@ env = "PYTEST_CACHE_DIR"
 key = "pyproject.toml"
 
 [jobs.lint]
-run = "ruff check src tests"
+run = "ruff check src tests && ruff format --check src tests"
 requires = { os = "linux", arch = "x86_64", isolation = "sandbox" }
 resources = { cpus = 2, ram_gib = 2, timeout_min = 5 }
 inputs = ["src/**", "tests/**", "pyproject.toml"]

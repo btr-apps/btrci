@@ -10,6 +10,7 @@
       pySrc = pkgs: pkgs.lib.fileset.toSource {
         root = ./.;
         fileset = pkgs.lib.fileset.unions [
+          ./.github/workflows/local-passes.yml
           ./pyproject.toml
           ./src
           ./tests
@@ -28,6 +29,7 @@
             pkgs.ruff
             pkgs.git
             pkgs.gh
+            pkgs.jq
             pkgs.openssh
           ];
         };
@@ -42,6 +44,7 @@
           nativeBuildInputs = [
             (pkgs.python3.withPackages (ps: [ ps.pytest ]))
             pkgs.git
+            pkgs.jq
           ];
         } ''
           export HOME=$TMPDIR/home

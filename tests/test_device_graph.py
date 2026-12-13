@@ -174,10 +174,102 @@ def test_capability_matching_trust_tiers_and_target_filters(tmp_path: Path) -> N
         graph.select_node(arm_job, actor="stranger", trusted_owner="schiffy91").name
         == "hetzner-cax31"
     )
+    # Org repo passing trusted_actors allows the owner account on owned nodes
+    assert (
+        graph.select_node(
+            win_job,
+            actor="schiffy91",
+            trusted_owner="btr-apps",
+            trusted_actors=("btr-apps", "schiffy91"),
+        ).name
+        == "win11-dev-x64"
+    )
 
     # Target filter by parent host or platform
     assert graph.select_node(win_job, targets=("FRACTAL-NORTH",)).name == "win11-dev-x64"
     assert graph.select_node(win_job, targets=("mbp21",)) is None
+
+
+def test_loads_nixos_hosts_catalog_schema(tmp_path: Path) -> None:
+    catalog = tmp_path / "devices.toml"
+    catalog.write_text(
+        """schema = 1
+local_host = "mbp21"
+
+[hosts.mbp21]
+cpus = 10
+enabled = true
+ram_gib = 64
+ssh_host = "mbp21.local"
+ssh_port = 22
+ssh_user = "tester"
+tier = "owned"
+
+[hosts.mbp21.capabilities]
+arch = ["arm64"]
+isolation = ["sandbox", "bare-metal"]
+os = ["macos"]
+
+[hosts.FRACTAL-NORTH]
+cpus = 16
+enabled = true
+initrd_ssh_port = 2222
+lan_ip = "192.168.50.67"
+locks = ["gpu:nvidia"]
+ram_gib = 62
+ssh_host = "FRACTAL-NORTH.local"
+ssh_port = 22
+ssh_user = "agent"
+tier = "owned"
+
+[hosts.FRACTAL-NORTH.capabilities]
+arch = ["x86_64"]
+gpu = ["nvidia-cuda"]
+isolation = ["sandbox", "bare-metal"]
+os = ["linux"]
+
+[hosts.FRACTAL-NORTH.wake]
+wol_broadcast = "192.168.50.255"
+wol_mac = "aa:bb:cc:dd:ee:ff"
+wol_port = 9
+
+[hosts.hetzner-disabled]
+cpus = 8
+enabled = false
+ram_gib = 16
+ssh_host = "hetzner-disabled"
+ssh_port = 22
+ssh_user = "agent"
+tier = "hetzner"
+
+[hosts.hetzner-disabled.capabilities]
+arch = ["arm64"]
+isolation = ["sandbox"]
+os = ["linux"]
+""",
+        encoding="utf-8",
+    )
+    graph = load_devices_toml(catalog)
+    assert graph.local_node == "mbp21"
+    assert graph.nodes["mbp21"].is_local_host
+    assert graph.nodes["FRACTAL-NORTH"].transport == "ssh://agent@FRACTAL-NORTH.local"
+    assert graph.nodes["FRACTAL-NORTH"].wake.wol_mac == "aa:bb:cc:dd:ee:ff"
+    assert graph.nodes["FRACTAL-NORTH"].wake.broadcast == "192.168.50.255"
+    assert graph.nodes["FRACTAL-NORTH"].wake.initrd_ssh_port == 2222
+
+    linux_job = JobSpec(
+        name="linux-unit",
+        run="pytest -q",
+        requires={"os": "linux", "arch": "x86_64", "isolation": "sandbox"},
+    )
+    assert graph.select_node(linux_job).name == "FRACTAL-NORTH"
+
+    disabled_arm_job = JobSpec(
+        name="arm-unit",
+        run="pytest -q",
+        requires={"os": "linux", "arch": "arm64", "isolation": "sandbox"},
+    )
+    assert graph.select_node(disabled_arm_job) is None
 
 
 def test_invalid_devices_rejected(tmp_path: Path) -> None:
