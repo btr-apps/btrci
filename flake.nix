@@ -53,6 +53,15 @@
         let
           system = pkgs.stdenv.hostPlatform.system;
           btrcPkgs = btrc.packages.${system};
+          prepareWorkspace = ''
+            export HOME="$TMPDIR/home"
+            export BTRC_CACHE_DIR="$TMPDIR/btrc-cache"
+            export BTRC_STATE_DIR="$TMPDIR/btrc-state"
+            mkdir -p "$HOME" "$BTRC_CACHE_DIR" "$BTRC_STATE_DIR"
+            cp -r ${workspaceSrc pkgs} "$TMPDIR/work"
+            chmod -R u+w "$TMPDIR/work"
+            cd "$TMPDIR/work"
+          '';
         in {
           btrci = import ./tests/btrci.nix {
             inherit pkgs;
@@ -62,13 +71,7 @@
           btrc-check = pkgs.runCommand "btrci-btrc-check" {
             nativeBuildInputs = [ btrcPkgs.btrc-build ];
           } ''
-            export HOME="$TMPDIR/home"
-            export BTRC_CACHE_DIR="$TMPDIR/btrc-cache"
-            export BTRC_STATE_DIR="$TMPDIR/btrc-state"
-            mkdir -p "$HOME" "$BTRC_CACHE_DIR" "$BTRC_STATE_DIR"
-            cp -r ${workspaceSrc pkgs} "$TMPDIR/work"
-            chmod -R u+w "$TMPDIR/work"
-            cd "$TMPDIR/work"
+            ${prepareWorkspace}
             btrc-build check --strict-warnings
             touch "$out"
           '';
@@ -84,14 +87,8 @@
               pkgs.bash
             ];
           } ''
-            export HOME="$TMPDIR/home"
-            export BTRC_CACHE_DIR="$TMPDIR/btrc-cache"
-            export BTRC_STATE_DIR="$TMPDIR/btrc-state"
             export BTRCI_DEVICES=none
-            mkdir -p "$HOME" "$BTRC_CACHE_DIR" "$BTRC_STATE_DIR"
-            cp -r ${workspaceSrc pkgs} "$TMPDIR/work"
-            chmod -R u+w "$TMPDIR/work"
-            cd "$TMPDIR/work"
+            ${prepareWorkspace}
             btrc-build test --verbose
             touch "$out"
           '';
