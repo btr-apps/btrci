@@ -451,10 +451,7 @@ class Scheduler {
 			var waker = HostWake(SystemWakeTransport());
 			for hostName in wakeHosts {
 				DeviceNode hopNode = graph.nodes.get(hostName);
-				Vector<DeviceNode> sshChain = graph.sshHops(hostName);
-				Vector<DeviceNode> jumps = [];
-				for (int i = 0; i + 1 < sshChain.length; i++) { jumps.push(sshChain.get(i)); }
-				WakeResult res = waker.wakeNode(hopNode, 90, 2000, false, jumps);
+				WakeResult res = waker.wakeNode(hopNode, 90, 2000, false, graph.sshJumpHosts(hostName));
 				Console.log(f"btrci: wake {hostName}: {res.message}");
 				Console.flush();
 				if (!res.ready()) { return res.exitCode(); }

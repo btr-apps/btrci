@@ -399,6 +399,14 @@ class DeviceGraph {
 		return hops;
 	}
 
+	/// SSH proxies along the route, excluding the destination host.
+	public Vector<DeviceNode> sshJumpHosts(string targetName) {
+		Vector<DeviceNode> hops = self.sshHops(targetName);
+		Vector<DeviceNode> jumps = [];
+		for (int i = 0; i + 1 < hops.length; i++) { jumps.push(hops.get(i)); }
+		return jumps;
+	}
+
 	/// Whether every remote hop leading to `node` is online or wakeable.
 	public bool canScheduleNode(DeviceNode node, bool allowWakeable = true) {
 		Vector<DeviceNode> chain = self.pathTo(node.name);

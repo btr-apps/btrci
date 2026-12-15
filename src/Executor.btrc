@@ -33,6 +33,12 @@ class PreparedCommand {
 		self.bundlePath = "";
 	}
 
+	class PreparedCommand fromArgv(Vector<string> argv, string cwd) {
+		Vector<string> args = [];
+		for (int i = 1; i < argv.length; i++) { args.push(argv.get(i)); }
+		return PreparedCommand(argv.get(0), args, cwd);
+	}
+
 	/// Removes any temporary bundle staging directory created for remote SSH execution.
 	public void cleanup() {
 		if (!self.tempDir.isEmpty() && FileSystem.isDir(self.tempDir)) {
@@ -64,6 +70,20 @@ class Executor {
 		return mins > 0 ? mins * 60 : 0;
 	}
 
+	class void appendGuestEnv(Vector<string> argv, string flag, JobSpec job, CacheAttachments attachments) {
+		for assignment in attachments.envAssignments() {
+			argv.push(flag);
+			argv.push(assignment);
+		}
+		Vector<string> sortedAllow = job.envAllowlist.sorted();
+		for key in sortedAllow {
+			if (!attachments.env.contains(key) && Environment.has(key)) {
+				argv.push(flag);
+				argv.push(f"{key}={Environment.get(key, "")}");
+			}
+		}
+	}
+
 	/// Builds `podman run --rm ...` argv with workspace, node bind mounts, and selected caches.
 	class Vector<string> buildPodmanArgv(DeviceNode node, JobSpec job, string workdir, CacheAttachments attachments, string podmanBin = "") {
 		string bin = podmanBin;
@@ -85,17 +105,7 @@ class Executor {
 			argv.push("-v");
 			argv.push(cacheMount);
 		}
-		for assignment in attachments.envAssignments() {
-			argv.push("-e");
-			argv.push(assignment);
-		}
-		Vector<string> sortedAllow = job.envAllowlist.sorted();
-		for key in sortedAllow {
-			if (!attachments.env.contains(key) && Environment.has(key)) {
-				argv.push("-e");
-				argv.push(f"{key}={Environment.get(key, "")}");
-			}
-		}
+		Executor.appendGuestEnv(argv, "-e", job, attachments);
 		argv.push(node.image);
 		argv.push(node.containerShell.isEmpty() ? "sh" : node.containerShell);
 		argv.push("-c");
@@ -130,17 +140,7 @@ class Executor {
 			argv.push("--share");
 			argv.push(share);
 		}
-		for assignment in attachments.envAssignments() {
-			argv.push("--env");
-			argv.push(assignment);
-		}
-		Vector<string> sortedAllow = job.envAllowlist.sorted();
-		for key in sortedAllow {
-			if (!attachments.env.contains(key) && Environment.has(key)) {
-				argv.push("--env");
-				argv.push(f"{key}={Environment.get(key, "")}");
-			}
-		}
+		Executor.appendGuestEnv(argv, "--env", job, attachments);
 		argv.push("--");
 		argv.push(job.run);
 		return argv;
@@ -189,43 +189,49 @@ class Executor {
 		return lines.join("\n");
 	}
 
+	class Vector<string> nodeArgv(DeviceNode node, JobSpec job, string cwd, CacheAttachments attachments) {
+		if (node.kind == "podman") { return Executor.buildPodmanArgv(node, job, cwd, attachments); }
+		if (node.kind == "btrvm") { return Executor.buildBtrvmArgv(node, job, cwd, attachments); }
+		return ["sh", "-c", job.run];
+	}
+
+	class PreparedCommand prepareLocal(DeviceNode node, JobSpec job, string cwd, CacheAttachments attachments) {
+		var prep = PreparedCommand.fromArgv(Executor.nodeArgv(node, job, cwd, attachments), cwd);
+		prep.env = attachments.envAssignments();
+		prep.unsetEnv = attachments.unsetEnv;
+		return prep;
+	}
+
+	class string remoteCommand(DeviceNode node, JobSpec job, CacheAttachments attachments, string cwd, bool bundled) {
+		if (node.kind != "podman" && node.kind != "btrvm") { return job.run; }
+		Vector<string> argv = Executor.nodeArgv(node, job, bundled ? "__BTRCI_WORKDIR__" : cwd, attachments);
+		Vector<string> quoted = [];
+		for part in argv {
+			if (bundled && node.kind == "podman" && part == "__BTRCI_WORKDIR__:/workspace") {
+				quoted.push("\"$RUN_DIR:/workspace\"");
+			} else if (bundled && node.kind == "btrvm" && part == "workspace:__BTRCI_WORKDIR__:rw") {
+				quoted.push("\"workspace:$RUN_DIR:rw\"");
+			} else {
+				quoted.push(ShellWords.quote(part));
+			}
+		}
+		return quoted.join(" ");
+	}
+
+	class PreparedCommand prepareSsh(DeviceNode hostNode, Vector<DeviceNode> jumpHosts, string script, string cwd) {
+		Vector<string> argv = HostWake.sshCommandPrefix(hostNode, jumpHosts);
+		argv.push(f"sh -c {ShellWords.quote(script)}");
+		return PreparedCommand.fromArgv(argv, cwd);
+	}
+
 	/// Prepares the exact process command (creating a temp git bundle for remote SSH nodes).
 	class PreparedCommand prepareCommand(GitRepo gitRepo, DeviceGraph graph, DeviceNode node, JobSpec job, string commit, CacheAttachments attachments) {
 		DeviceNode hostNode = graph.hostFor(node.name);
 		string repoRoot = gitRepo.root();
 
-		if (hostNode.isLocalHost()) {
-			if (node.kind == "podman") {
-				Vector<string> argv = Executor.buildPodmanArgv(node, job, repoRoot, attachments);
-				Vector<string> args = [];
-				for (int i = 1; i < argv.length; i++) { args.push(argv.get(i)); }
-				var prep = PreparedCommand(argv.get(0), args, repoRoot);
-				prep.env = attachments.envAssignments();
-				prep.unsetEnv = attachments.unsetEnv;
-				return prep;
-			}
-			if (node.kind == "btrvm") {
-				Vector<string> argv = Executor.buildBtrvmArgv(node, job, repoRoot, attachments);
-				Vector<string> args = [];
-				for (int i = 1; i < argv.length; i++) { args.push(argv.get(i)); }
-				var prep = PreparedCommand(argv.get(0), args, repoRoot);
-				prep.env = attachments.envAssignments();
-				prep.unsetEnv = attachments.unsetEnv;
-				return prep;
-			}
-			var prep = PreparedCommand("sh", ["-c", job.run], repoRoot);
-			prep.env = attachments.envAssignments();
-			prep.unsetEnv = attachments.unsetEnv;
-			return prep;
-		}
+		if (hostNode.isLocalHost()) { return Executor.prepareLocal(node, job, repoRoot, attachments); }
 
-		// Remote execution over SSH: stream clean git bundle into ephemeral worktree on `hostNode`.
-		Vector<DeviceNode> sshHops = graph.sshHops(node.name);
-		Vector<DeviceNode> jumpHosts = [];
-		for (int i = 0; i + 1 < sshHops.length; i++) {
-			jumpHosts.push(sshHops.get(i));
-		}
-
+		Vector<DeviceNode> jumpHosts = graph.sshJumpHosts(node.name);
 		Map<string, string> allowlisted = {};
 		for key in job.envAllowlist {
 			if (Environment.has(key)) {
@@ -233,42 +239,14 @@ class Executor {
 			}
 		}
 
-		string innerCmd = job.run;
-		if (node.kind == "podman") {
-			Vector<string> argv = Executor.buildPodmanArgv(node, job, "__BTRCI_WORKDIR__", attachments);
-			Vector<string> quoted = [];
-			for part in argv {
-				if (part == "__BTRCI_WORKDIR__:/workspace") {
-					quoted.push("\"$RUN_DIR:/workspace\"");
-				} else {
-					quoted.push(ShellWords.quote(part));
-				}
-			}
-			innerCmd = quoted.join(" ");
-		} else if (node.kind == "btrvm") {
-			Vector<string> argv = Executor.buildBtrvmArgv(node, job, "__BTRCI_WORKDIR__", attachments);
-			Vector<string> quoted = [];
-			for part in argv {
-				if (part == "workspace:__BTRCI_WORKDIR__:rw") {
-					quoted.push("\"workspace:$RUN_DIR:rw\"");
-				} else {
-					quoted.push(ShellWords.quote(part));
-				}
-			}
-			innerCmd = quoted.join(" ");
-		}
-
+		string innerCmd = Executor.remoteCommand(node, job, attachments, repoRoot, true);
 		string shortSha = commit.length >= 12 ? commit.substring(0, 12) : commit;
 		string runId = f"{shortSha}-{Platform.pid()}-{DateTime.nowUtc().toUnix()}";
 		string remoteScript = Executor.buildRemoteScript(hostNode.workRoot, runId, innerCmd, attachments, allowlisted);
 		string tmpDir = FileSystem.tempDir("btrci-bundle-");
 		string bundlePath = PathTools.join(tmpDir, f"{shortSha}.bundle");
 		gitRepo.createBundle(commit, bundlePath);
-		Vector<string> sshArgv = HostWake.sshCommandPrefix(hostNode, jumpHosts);
-		sshArgv.push(f"sh -c {ShellWords.quote(remoteScript)}");
-		Vector<string> sshArgs = [];
-		for (int i = 1; i < sshArgv.length; i++) { sshArgs.push(sshArgv.get(i)); }
-		var prep = PreparedCommand(sshArgv.get(0), sshArgs, repoRoot);
+		var prep = Executor.prepareSsh(hostNode, jumpHosts, remoteScript, repoRoot);
 		prep.tempDir = tmpDir;
 		prep.bundlePath = bundlePath;
 		return prep;
@@ -308,56 +286,15 @@ class Executor {
 	/// Prepares a direct process command on `node` without requiring a git repository or bundle.
 	class PreparedCommand prepareDirectCommand(DeviceGraph graph, DeviceNode node, JobSpec job, string cwd, CacheAttachments attachments) {
 		DeviceNode hostNode = graph.hostFor(node.name);
-		if (hostNode.isLocalHost()) {
-			if (node.kind == "podman") {
-				Vector<string> argv = Executor.buildPodmanArgv(node, job, cwd, attachments);
-				Vector<string> args = [];
-				for (int i = 1; i < argv.length; i++) { args.push(argv.get(i)); }
-				var prep = PreparedCommand(argv.get(0), args, cwd);
-				prep.env = attachments.envAssignments();
-				prep.unsetEnv = attachments.unsetEnv;
-				return prep;
-			}
-			if (node.kind == "btrvm") {
-				Vector<string> argv = Executor.buildBtrvmArgv(node, job, cwd, attachments);
-				Vector<string> args = [];
-				for (int i = 1; i < argv.length; i++) { args.push(argv.get(i)); }
-				var prep = PreparedCommand(argv.get(0), args, cwd);
-				prep.env = attachments.envAssignments();
-				prep.unsetEnv = attachments.unsetEnv;
-				return prep;
-			}
-			var prep = PreparedCommand("sh", ["-c", job.run], cwd);
-			prep.env = attachments.envAssignments();
-			prep.unsetEnv = attachments.unsetEnv;
-			return prep;
-		}
+		if (hostNode.isLocalHost()) { return Executor.prepareLocal(node, job, cwd, attachments); }
 
-		Vector<DeviceNode> sshHops = graph.sshHops(node.name);
-		Vector<DeviceNode> jumpHosts = [];
-		for (int i = 0; i + 1 < sshHops.length; i++) { jumpHosts.push(sshHops.get(i)); }
-		string innerCmd = job.run;
-		if (node.kind == "podman") {
-			Vector<string> argv = Executor.buildPodmanArgv(node, job, cwd, attachments);
-			Vector<string> quoted = [];
-			for part in argv { quoted.push(ShellWords.quote(part)); }
-			innerCmd = quoted.join(" ");
-		} else if (node.kind == "btrvm") {
-			Vector<string> argv = Executor.buildBtrvmArgv(node, job, cwd, attachments);
-			Vector<string> quoted = [];
-			for part in argv { quoted.push(ShellWords.quote(part)); }
-			innerCmd = quoted.join(" ");
-		}
-
+		Vector<DeviceNode> jumpHosts = graph.sshJumpHosts(node.name);
+		string innerCmd = Executor.remoteCommand(node, job, attachments, cwd, false);
 		Vector<string> lines = ["set -eu"];
 		for u in attachments.unsetEnv { lines.push(f"unset {ShellWords.quote(u)}"); }
 		for k, v in attachments.env { lines.push(f"export {k}={ShellWords.quote(v)}"); }
 		lines.push(innerCmd);
-		Vector<string> sshArgv = HostWake.sshCommandPrefix(hostNode, jumpHosts);
-		sshArgv.push(f"sh -c {ShellWords.quote(lines.join("\n"))}");
-		Vector<string> sshArgs = [];
-		for (int i = 1; i < sshArgv.length; i++) { sshArgs.push(sshArgv.get(i)); }
-		return PreparedCommand(sshArgv.get(0), sshArgs, cwd);
+		return Executor.prepareSsh(hostNode, jumpHosts, lines.join("\n"), cwd);
 	}
 
 	/// Executes an already-prepared command synchronously, streaming live output to Console and optional `logPath`.
